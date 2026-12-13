@@ -323,8 +323,19 @@ static loff_t iomap_dio_bio_iter(const struct iomap_iter *iter,
 					nr_pages, !(dio->flags & IOMAP_DIO_WRITE), true);
 
 		bio = iomap_dio_alloc_bio(iter, dio, nr_pages, bio_opf);
-		fscrypt_set_bio_crypt_ctx(bio, inode, pos >> inode->i_blkbits,
-					  GFP_KERNEL);
+#ifdef CONFIG_F2FS_SEQZONE
+		/* SEQZONE stores the DUN of the start of this mapping.
+		 * A mapping may be split across several BIOs.
+		 */
+		if (iomap->android_kabi_reserved1)
+			fscrypt_set_bio_crypt_ctx(bio, inode,
+				iomap->android_kabi_reserved1 +
+				((pos - iomap->offset) >> inode->i_blkbits),
+				GFP_KERNEL);
+		else
+#endif
+			fscrypt_set_bio_crypt_ctx(bio, inode,
+					pos >> inode->i_blkbits, GFP_KERNEL);
 		bio->bi_iter.bi_sector = iomap_sector(iomap, pos);
 		bio->bi_ioprio = dio->iocb->ki_ioprio;
 		bio->bi_private = dio;
