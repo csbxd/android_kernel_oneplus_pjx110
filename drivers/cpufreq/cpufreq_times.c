@@ -17,6 +17,7 @@
 #include <linux/cpufreq_times.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
+#include <linux/pid_namespace.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -148,7 +149,10 @@ void cpufreq_acct_update_power(struct task_struct *p, u64 cputime)
 		p->time_in_state[state] += cputime;
 	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 
-	trace_android_vh_cpufreq_acct_update_power(cputime, p, state);
+	/* MIDAS uses a global TGID in a namespace-local lookup. */
+	if (task_active_pid_ns(current) == &init_pid_ns &&
+	    (p == current || task_active_pid_ns(p) == &init_pid_ns))
+		trace_android_vh_cpufreq_acct_update_power(cputime, p, state);
 }
 
 static int cpufreq_times_get_index(struct cpu_freqs *freqs, unsigned int freq)

@@ -279,6 +279,7 @@ static void *lru_gen_eviction(struct folio *folio,
 
 	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_GEN_TOKEN_SHIFT > BITS_PER_LONG - EVICTION_SHIFT);
 
+	/* FIXME: chp doesn't care */
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	lrugen = &lruvec->lrugen;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
@@ -317,6 +318,7 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 	if (memcg_id != mem_cgroup_id(memcg))
 		goto unlock;
 
+	/* FIXME: chp doesn't care */
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	lrugen = &lruvec->lrugen;
 
@@ -430,7 +432,12 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
 	if (lru_gen_enabled())
 		return lru_gen_eviction(folio, target_memcg);
 
-	lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+	if (ContPteExtLRUHugeFolio(folio))
+		lruvec = mem_cgroup_chp_lruvec(target_memcg, pgdat);
+	else
+#endif
+		lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
 	/* XXX: target_memcg can be NULL, go through lruvec */
 	memcgid = mem_cgroup_id(lruvec_memcg(lruvec));
 	eviction = atomic_long_read(&lruvec->nonresident_age);
@@ -499,7 +506,12 @@ void workingset_refault(struct folio *folio, void *shadow)
 	eviction_memcg = mem_cgroup_from_id(memcgid);
 	if (!mem_cgroup_disabled() && !eviction_memcg)
 		goto out;
-	eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+	if (ContPteExtLRUHugeFolio(folio))
+		eviction_lruvec = mem_cgroup_chp_lruvec(eviction_memcg, pgdat);
+	else
+#endif
+		eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
 	refault = atomic_long_read(&eviction_lruvec->nonresident_age);
 
 	/*
@@ -530,7 +542,12 @@ void workingset_refault(struct folio *folio, void *shadow)
 	 */
 	nr = folio_nr_pages(folio);
 	memcg = folio_memcg(folio);
-	lruvec = mem_cgroup_lruvec(memcg, pgdat);
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+	if (ContPteExtLRUHugeFolio(folio))
+		lruvec = mem_cgroup_chp_lruvec(memcg, pgdat);
+	else
+#endif
+		lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
 	if (shadow_memcg_reclaim(shadow)) {
 		/*
@@ -699,7 +716,7 @@ static unsigned long count_shadow_nodes(struct shrinker *shrinker,
 	if (sc->memcg && !mem_cgroup_kmem_disabled()) {
 		struct lruvec *lruvec;
 		int i;
-
+		/* FIXME: chp doesn't care? */
 		lruvec = mem_cgroup_lruvec(sc->memcg, NODE_DATA(sc->nid));
 		for (pages = 0, i = 0; i < NR_LRU_LISTS; i++)
 			pages += lruvec_page_state_local(lruvec,

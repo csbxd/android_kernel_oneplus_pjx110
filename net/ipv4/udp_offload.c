@@ -361,7 +361,6 @@ struct sk_buff *__udp_gso_segment(struct sk_buff *gso_skb,
 		    !(skb_shinfo(gso_skb)->gso_type & SKB_GSO_DODGY) &&
 		    ip_hdr(skb_shinfo(gso_skb)->frag_list)->version == (is_ipv6 ? 6 : 4))
 			return __udp_gso_segment_list(gso_skb, features, is_ipv6);
-
 		ret = __skb_linearize(gso_skb);
 		if (ret)
 			return ERR_PTR(ret);

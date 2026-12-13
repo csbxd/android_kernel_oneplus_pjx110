@@ -73,6 +73,10 @@ struct task_delay_info;
 struct task_dma_buf_info;
 struct task_group;
 
+#ifdef CONFIG_HMBIRD_SCHED
+#include <linux/sched/ext.h>
+#endif
+
 /*
  * Task state bitmask. NOTE! These bits are also
  * encoded in fs/proc/array.c: get_task_state().
@@ -798,6 +802,15 @@ struct task_struct {
 	int				normal_prio;
 	unsigned int			rt_priority;
 
+#if defined(CONFIG_ARM64) && !defined(__GENKSYMS__)
+	/* PJX110: stock BTF has a 44-byte hole before the aligned se.
+	 * Preserve slots 2/3 for DMA-BUF and the Oplus scheduler. */
+	unsigned int user_dumpable:1;
+#ifdef CONFIG_SYSVIPC
+	struct sysv_sem sysvsem;
+	struct sysv_shm sysvshm;
+#endif
+#endif
 	struct sched_entity		se;
 	struct sched_rt_entity		rt;
 	struct sched_dl_entity		dl;
@@ -1096,10 +1109,6 @@ struct task_struct {
 
 	struct nameidata		*nameidata;
 
-#ifdef CONFIG_SYSVIPC
-	struct sysv_sem			sysvsem;
-	struct sysv_shm			sysvshm;
-#endif
 #ifdef CONFIG_DETECT_HUNG_TASK
 	unsigned long			last_switch_count;
 	unsigned long			last_switch_time;
@@ -1558,10 +1567,7 @@ struct task_struct {
 
 	ANDROID_KABI_USE(1, unsigned int saved_state);
 	ANDROID_KABI_USE(2, struct task_dma_buf_info *dmabuf_info);
-	ANDROID_KABI_USE(3, struct {
-		/* Save user-dumpable when mm goes away */
-		unsigned	user_dumpable:1;
-		});
+	ANDROID_KABI_USE(3, struct sched_ext_entity *scx);
 	ANDROID_KABI_RESERVE(4);
 	ANDROID_KABI_RESERVE(5);
 	ANDROID_KABI_RESERVE(6);
@@ -1584,6 +1590,16 @@ struct task_struct {
 	 * Do not put anything below here!
 	 */
 };
+#if defined(CONFIG_ARM64) && defined(CONFIG_SYSVIPC) && !defined(__GENKSYMS__)
+_Static_assert(offsetof(struct task_struct, sysvsem) == 152, "IPC start");
+_Static_assert(offsetof(struct task_struct, sysvshm) == 160, "IPC list");
+_Static_assert(offsetof(struct task_struct, se) == 192, "scheduler offset");
+_Static_assert(offsetof(struct task_struct, dmabuf_info) == 3608, "DMA-BUF offset");
+_Static_assert(offsetof(struct task_struct, scx) == 3616, "SCX offset");
+_Static_assert(offsetof(struct task_struct, thread) == 3664, "thread offset");
+_Static_assert(sizeof(struct task_struct) == 4800, "task_struct size");
+#endif
+
 
 static inline struct pid *task_pid(struct task_struct *task)
 {
@@ -1939,6 +1955,55 @@ static inline int task_nice(const struct task_struct *p)
 {
 	return PRIO_TO_NICE((p)->static_prio);
 }
+
+#ifdef CONFIG_HMBIRD_SCHED
+#define SCHED_PROP_DEADLINE_MASK (0xFF) /* deadline for ext sched class */
+#define SCHED_PROP_DEADLINE_LEVEL1 (1)  /* 1ms for user-aware audio tasks */
+#define SCHED_PROP_DEADLINE_LEVEL2 (2)  /* 2ms for user-aware touch tasks */
+#define SCHED_PROP_DEADLINE_LEVEL3 (3)  /* 4ms for user aware dispaly tasks */
+#define SCHED_PROP_DEADLINE_LEVEL4 (4)  /* 6ms */
+#define SCHED_PROP_DEADLINE_LEVEL5 (5)  /* 8ms */
+#define SCHED_PROP_DEADLINE_LEVEL6 (6)  /* 16ms */
+#define SCHED_PROP_DEADLINE_LEVEL7 (7)  /* 32ms */
+#define SCHED_PROP_DEADLINE_LEVEL8 (8)  /* 64ms */
+#define SCHED_PROP_DEADLINE_LEVEL9 (9)  /* 128ms */
+#define SCHED_EXT_DSQ_TYPE_PERIOD		(0) /* period dsq of scx */
+#define SCHED_EXT_DSQ_TYPE_NON_PERIOD	(1) /* non period dsq of scx */
+static inline long sched_prop_get_deadline_dsq_id(struct task_struct *p)
+{
+	return (p->scx->sched_prop & SCHED_PROP_DEADLINE_MASK) - 1;
+}
+
+#define SCHED_PROP_TOP_THREAD_SHIFT (8)
+#define SCHED_PROP_TOP_THREAD_MASK  (0xf << SCHED_PROP_TOP_THREAD_SHIFT)
+static inline int sched_prop_get_top_thread_id(struct task_struct *p)
+{
+	return (p->scx->sched_prop & SCHED_PROP_TOP_THREAD_MASK) >> SCHED_PROP_TOP_THREAD_SHIFT;
+}
+
+static inline int sched_set_sched_prop(struct task_struct *p, unsigned long sp)
+{
+	if (NULL == p->scx)
+		return 0;
+
+	p->scx->sched_prop = sp;
+	return 0;
+}
+
+static inline unsigned long sched_get_sched_prop(struct task_struct *p)
+{
+	return p->scx->sched_prop;
+}
+
+/* For why we choose (MAX_RT_PRIO / 2), see sched_set_fifo(). */
+static inline bool reject_change_to_scx(struct task_struct *p, int prio)
+{
+	int sp_dl = p->scx->sched_prop & SCHED_PROP_DEADLINE_MASK;
+
+	return (prio < (MAX_RT_PRIO >> 1)) && (sp_dl < SCHED_PROP_DEADLINE_LEVEL3);
+}
+bool task_is_scx(struct task_struct *p);
+#endif
 
 extern int can_nice(const struct task_struct *p, const int nice);
 extern int task_curr(const struct task_struct *p);
