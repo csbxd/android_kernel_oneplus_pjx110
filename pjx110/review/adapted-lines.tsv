@@ -1,0 +1,121 @@
+hunk	file	source_line	original	decision
+V012	fs/f2fs/compress.c	178	memset(cc->di, 0, sizeof(cc->di));	缓存布局，按大小申请索引，以位图表示原地页。
+V020	fs/f2fs/compress.c	343	if (f2fs_compress_layout(dic->inode) == COMPRESS_FIXED_INPUT) {	缓存布局，按大小申请索引，以位图表示原地页。
+V021	fs/f2fs/compress.c	363	!!dic->inplace_io[dic->current_blk]);	缓存布局，按大小申请索引，以位图表示原地页。
+V021	fs/f2fs/compress.c	366	KERN_ERR, F2FS_I_SB(dic->inode)->sb->s_id, ret);	缓存布局，按大小申请索引，以位图表示原地页。
+V039	fs/f2fs/compress.c	932	cc->cpages = page_array_alloc(cc->inode, cc->nr_cpages);	用 ACK 的 sbi 参数分配和回收页表。
+V039	fs/f2fs/compress.c	1089	page_array_free(cc->inode, cc->cpages, cc->nr_cpages);	用 ACK 的 sbi 参数分配和回收页表。
+V043	fs/f2fs/compress.c	1221	struct f2fs_sb_info *sbi = F2FS_I_SB(dic->inode);	缓存布局，按大小申请索引，以位图表示原地页。
+V043	fs/f2fs/compress.c	1236	void *unmap_addr = NULL;	记录真实 kmap_atomic 地址，两种映射路径均配对。
+V043	fs/f2fs/compress.c	1257	/*fix coverity error: Out-of-bounds read array dic->di*/	定长输出索引及长度校验，错误返回 EFSCORRUPTED。
+V043	fs/f2fs/compress.c	1258	if(lstart >= dic->cluster_size) {	定长输出索引及长度校验，错误返回 EFSCORRUPTED。
+V043	fs/f2fs/compress.c	1259	f2fs_bug_on(sbi, 1);	定长输出索引及长度校验，错误返回 EFSCORRUPTED。
+V043	fs/f2fs/compress.c	1260	return -EIO;	定长输出索引及长度校验，错误返回 EFSCORRUPTED。
+V043	fs/f2fs/compress.c	1315	dic->cbuf = kmap_atomic(dic->cpages[blkidx]);	记录真实 kmap_atomic 地址，两种映射路径均配对。
+V043	fs/f2fs/compress.c	1336	if (dic->inplace_io[blkidx] &&	缓存布局，按大小申请索引，以位图表示原地页。
+V043	fs/f2fs/compress.c	1338	unmap_addr = dic->cbuf;	记录真实 kmap_atomic 地址，两种映射路径均配对。
+V043	fs/f2fs/compress.c	1378	if (f2fs_compress_layout(dic->inode) == COMPRESS_FIXED_INPUT)	缓存布局，按大小申请索引，以位图表示原地页。
+V048	fs/f2fs/compress.c	2226	struct f2fs_sb_info *sbi = F2FS_I_SB(dic->inode);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V055	fs/f2fs/compress.c	2307	if (f2fs_compress_layout(dic->inode) == COMPRESS_FIXED_INPUT) {	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V058	fs/f2fs/compress.c	2329	for (i = 0; i < dic->cluster_size; i++)	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V058	fs/f2fs/compress.c	2330	dic->di[i] = cc->di[i];	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V058	fs/f2fs/compress.c	2386	if (dic->di[i].cross_block) {	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V058	fs/f2fs/compress.c	2388	f2fs_bug_on(sbi, i == 0);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V058	fs/f2fs/compress.c	2416	if (dic->di[i].cross_block && dic->di[i-1].is_compress) {	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V058	fs/f2fs/compress.c	2419	dic->inplace_io[prev_blkidx] = 1;	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V061	fs/f2fs/compress.c	2466	if (f2fs_compress_layout(dic->inode) == COMPRESS_FIXED_INPUT)	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V062	fs/f2fs/compress.c	2469	for (i = 0; i < dic->cluster_size; i++) {	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V062	fs/f2fs/compress.c	2470	if (dic->rpages[i])	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V062	fs/f2fs/compress.c	2471	continue;	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V062	fs/f2fs/compress.c	2472	if (!dic->tpages[i])	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V062	fs/f2fs/compress.c	2473	continue;	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V062	fs/f2fs/compress.c	2474	f2fs_compress_free_page(dic->tpages[i]);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2477	for (i = 0; i < dic->nr_cpages; i++) {	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2478	struct page *cpage;	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2480	if (!dic->cpages[i])	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2481	continue;	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2483	cpage = dic->cpages[i];	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2484	#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2485	if (dic->inplace_io[i]) {	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2486	detach_page_private(cpage);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2487	unlock_page(cpage);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V063	fs/f2fs/compress.c	2489	f2fs_compress_free_page(cpage);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V064	fs/f2fs/compress.c	2491	#else	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V064	fs/f2fs/compress.c	2492	f2fs_compress_free_page(cpage);	C02 至 C09，采用 ACK 动态页表并区分原地页与独立压缩页。
+V125	fs/f2fs/data.c	1765	&dn->data_blkaddr, &sum, seg_type, NULL, dn->use_seqzone);	C11，传入 use_seqzone，保留失败回滚。
+V134	fs/f2fs/data.c	2078	f2fs_seqzone_file(inode)	统一分段加密索引的逻辑页回落、直接映射及读写语义。
+V134	fs/f2fs/data.c	2079	&& seqzone_index(inode, dn.node_page, dn.ofs_in_node) != map->m_seqblk + ofs)	统一分段加密索引的逻辑页回落、直接映射及读写语义。
+V134	fs/f2fs/data.c	2080	goto sync_out;	统一分段加密索引的逻辑页回落、直接映射及读写语义。
+V147	fs/f2fs/data.c	3086	/* rewrite low ratio compress data w/ OPU to avoid fragmentation */	C12，采用新版压缩写回的异地写规则，保留解除共享限制。
+V147	fs/f2fs/data.c	3087	if (f2fs_compressed_file(inode) &&	C12，采用新版压缩写回的异地写规则，保留解除共享限制。
+V147	fs/f2fs/data.c	3088	F2FS_OPTION(sbi).compress_mode == COMPR_MODE_USER &&	C12，采用新版压缩写回的异地写规则，保留解除共享限制。
+V147	fs/f2fs/data.c	3089	is_inode_flag_set(inode, FI_ENABLE_COMPRESS))	C12，采用新版压缩写回的异地写规则，保留解除共享限制。
+V150	fs/f2fs/data.c	3209	fio->seqzone_index = dn.seqzone_index;	统一分段加密索引的逻辑页回落、直接映射及读写语义。
+V164	fs/f2fs/data.c	4701	map.m_seqblk = get_seqzone_index(inode, map.m_lblk);	统一分段加密索引的逻辑页回落、直接映射及读写语义。
+V187	fs/f2fs/f2fs.h	1712	"#define MAX_BLKS_PER_CLUSTER		(1 << 3) // MAX_COMPRESS_LOG_SIZE"	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V188	fs/f2fs/f2fs.h	1740	struct decompress_index di[MAX_BLKS_PER_CLUSTER];	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V189	fs/f2fs/f2fs.h	1764	"struct page *rpages[MAX_BLKS_PER_CLUSTER];		/* pages store raw data in cluster */"	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V190	fs/f2fs/f2fs.h	1766	"struct page *cpages[MAX_BLKS_PER_CLUSTER];		/* pages store compressed data in cluster */"	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V191	fs/f2fs/f2fs.h	1768	"struct page *tpages[MAX_BLKS_PER_CLUSTER];		/* temp pages to pad holes in cluster */"	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V193	fs/f2fs/f2fs.h	1811	struct decompress_index di[MAX_BLKS_PER_CLUSTER];	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V193	fs/f2fs/f2fs.h	1812	char inplace_io[MAX_BLKS_PER_CLUSTER];	按实际集群分配页和索引。位图按 1 << MAX_COMPRESS_LOG_SIZE 容纳最大集群。
+V226	fs/f2fs/file.c	197	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	204	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	214	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	255	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	288	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	437	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	441	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1201	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1211	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1232	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1244	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1252	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1370	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1377	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1395	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1407	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V226	fs/f2fs/file.c	1415	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V242	fs/f2fs/file.c	2332	static int f2fs_release_file(struct inode *inode, struct file *filp);	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2358	#ifdef CONFIG_F2FS_FS_DEDUP	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2365	if (inner) {	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2366	err = f2fs_file_open(inner, filp);	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2368	f2fs_release_file(inode, filp);	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2372	return err;	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2374	return finish_preallocate_blocks(inode);	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V245	fs/f2fs/file.c	2375	#else	C13，合并重复的配额分支，内层验证不单列 VFS 计数。
+V252	fs/f2fs/file.c	2753	STATX_ATTR_NOCOMPR |	C15，沿用 ACK 的属性掩码并保留 NOCOMPR。
+V258	fs/f2fs/file.c	3747	if (f2fs_compressed_file(inode)) {	C16，固定文件或原子文件不触发压缩解包回退。
+V306	fs/f2fs/file.c	6240	/* fix coverity error: Operands don't affect result, COMPRESS_MAX_FLAG==9, always false*/	用真实的布局与算法约束替代无效注释检查。
+V306	fs/f2fs/file.c	6241	//if (option.flag > BIT(COMPRESS_MAX_FLAG) - 1)	用真实的布局与算法约束替代无效注释检查。
+V306	fs/f2fs/file.c	6242	"//	return -EINVAL;"	用真实的布局与算法约束替代无效注释检查。
+V335	fs/f2fs/file.c	8044	f2fs_lock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V335	fs/f2fs/file.c	8079	f2fs_unlock_op(sbi);	按新版操作锁 API 传入本地 lc，获取和释放共用上下文。
+V342	fs/f2fs/file.c	8430	"buf = strcpy(buf, ""/data"");"	前缀跟随 dentry_path_raw 的实际返回位置，使用 f2fs_putname 归还缓冲。
+V344	fs/f2fs/file.c	8444	kfree(buf);	前缀跟随 dentry_path_raw 的实际返回位置，使用 f2fs_putname 归还缓冲。
+V401	fs/f2fs/segment.c	2908	void __f2fs_init_seqzone_curseg(struct f2fs_sb_info *sbi)	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V401	fs/f2fs/segment.c	2910	int i;	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V401	fs/f2fs/segment.c	2917	new_curseg(sbi, i, true);	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V401	fs/f2fs/segment.c	2918	stat_inc_seg_type(sbi, curseg);	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V402	fs/f2fs/segment.c	2930	if (f2fs_sb_has_seqzone(sbi))	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V402	fs/f2fs/segment.c	2931	__f2fs_init_seqzone_curseg(sbi);	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V407	fs/f2fs/segment.c	3460	smp_processor_id() + CURSEG_HOT_DATA_0;	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V408	fs/f2fs/segment.c	3526	new_curseg(sbi, real_type, false);	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V409	fs/f2fs/segment.c	3528	change_curseg(sbi, real_type);	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V410	fs/f2fs/segment.c	3559	fio->temp * F2FS_NR_CPUS + smp_processor_id() : fio->temp;	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V415	fs/f2fs/segment.c	4613	array[i].seg_type = (i - CURSEG_HOT_DATA_0) / 8 + CURSEG_HOT_DATA;	C23 至 C28，热温段切换保留失败传播，段和 BIO 共享分片。
+V458	fs/f2fs/sysfs.c	208	"len += snprintf(buf + len, PAGE_SIZE - len, ""%s%s"","	C30，采用 sysfs_emit_at 并明确字符串格式。
+V458	fs/f2fs/sysfs.c	214	"len += snprintf(buf + len, PAGE_SIZE - len, ""%s%s"","	C30，采用 sysfs_emit_at 并明确字符串格式。
+V468	fs/f2fs/sysfs.c	1013	return sysfs_emit(buf, seqzone_switch);	C30，采用 sysfs_emit_at 并明确字符串格式。
+V485	fs/iomap/direct-io.c	331	fscrypt_set_bio_crypt_ctx(bio, inode, iomap->android_kabi_reserved1 ?	直接 I/O 依映射起点与当前 BIO 的相对位置设置 DUN。
+V485	fs/iomap/direct-io.c	332	(loff_t)(iomap->android_kabi_reserved1) : pos >> inode->i_blkbits,	直接 I/O 依映射起点与当前 BIO 的相对位置设置 DUN。
+V485	fs/iomap/direct-io.c	333	GFP_KERNEL);	直接 I/O 依映射起点与当前 BIO 的相对位置设置 DUN。
+V485	fs/iomap/direct-io.c	334	#else	直接 I/O 依映射起点与当前 BIO 的相对位置设置 DUN。
+G079	fs/f2fs/compress.c	1767	/* use sbi in dic to avoid UFA of dic->inode*/	保留缓存的 sbi，将释放时的对象生命周期说明改成明确注释。
+G260	fs/f2fs/file.c	621	err = finish_preallocate_blocks(inode);	C13、C17，限制为真实 VFS 文件的打开和关闭。
+G260	fs/f2fs/file.c	622	if (!err)	C13、C17，限制为真实 VFS 文件的打开和关闭。
+G268	fs/f2fs/file.c	984	STATX_ATTR_NODUMP);	C15，保留 NOCOMPR 与新版 verity 处理。
+G298	fs/f2fs/file.c	2005	if (atomic_dec_and_test(&F2FS_I(inode)->open_count))	C13、C17，限制为真实 VFS 文件的打开和关闭。
+G560	fs/f2fs/segment.c	2937	return __f2fs_init_atgc_curseg(sbi);	C24，先处理 ATGC 返回值，再初始化一加分段。
+G588	fs/f2fs/segment.c	3552	ret = new_curseg(sbi, type, false);	C26、C27，按实际分片调用，仍接收并传播错误。
+G589	fs/f2fs/segment.c	3554	ret = change_curseg(sbi, type);	C26、C27，按实际分片调用，仍接收并传播错误。

@@ -1,0 +1,33 @@
+编号	文件	三方合并标记行	主题	处理	证据或限制
+C01	fs/f2fs/compress.c	387	LZ4 结果长度	保留新版 dic->sbi。固定输入按集群校验，固定输出按这一段的 expected 长度校验。	两种布局读回
+C02	fs/f2fs/compress.c	2245	解压算法快照	解压工作和最后一次释放都使用 dic 内保存的算法编号与 sbi，避免在页已解锁后再取 inode 字段。	重挂、部分读
+C03	fs/f2fs/compress.c	2260	临时页表	保留 ACK 的动态 tpages。固定输出绕过通用准备函数，在独立分支分配同等大小数组，跨块的补页可复用。	定长输出及混合内容
+C04	fs/f2fs/compress.c	2330	原始页表	按 cc->cluster_size 动态分配 rpages。保留 ACK 的分配失败处理和 slab 选择。	4 至 256 页
+C05	fs/f2fs/compress.c	2348	待完成页数	提前保存 sbi、算法和布局。固定输入计全部压缩页，固定输出只计真正提交的页，不用一种计数覆盖两种读路径。	随机读取
+C06	fs/f2fs/compress.c	2368	压缩页表	保留 ACK 的动态 cpages，再按布局选择逐页申请或利用交叉页原地读取。拷贝定长输出索引前检查分配返回值。	混合内容和跨页读
+C07	fs/f2fs/compress.c	2546	释放临时页	只释放用于补洞的页，页指针数组另行归还。释放路径使用 sbi 和布局快照。	重挂、解压
+C08	fs/f2fs/compress.c	2590	原地解压页所有权	复用的原始页只解除私有标记并解锁，独立压缩页归还页池。循环结束后仅释放一次 cpages。	定长输出随机读
+C09	fs/f2fs/compress.c	2601	释放原始页数组	保留 ACK 的 page_array_free，回收定长输出的索引副本与位图所在上下文。	混合内容及重复启动
+C10	fs/f2fs/data.c	1246	写队列与锁计时	保留 ACK 锁跟踪上下文 lc 和一加实际温度队列 real_temp，使用同一队列入队和提交。	加密随机写及并发
+C11	fs/f2fs/data.c	1812	新块计数回滚	传递 dn->use_seqzone，保留分配出错时对新增有效块计数的回滚。	空间耗尽和回收
+C12	fs/f2fs/data.c	3178	异地更新策略	采用 ACK 的压缩回落异地写条件，并额外保留解除去重时强制异地写。	压缩覆盖和解除共享
+C13	fs/f2fs/file.c	2389	打开文件计数	外层与内层共用配额、加密和预分配校验。内层只作递归检查，成功打开的 VFS 文件才增加一次 open_count。	去重文件重开、双句柄
+C14	fs/f2fs/file.c	2765	statx 属性	保留 NOCOMP 到 NOCOMPR 的映射。verity 标志由新版通用路径提供，不在 F2FS 内重复设置。	fs-verity 与 statx
+C15	fs/f2fs/file.c	2780	statx 掩码	将 NOCOMPR 合入新版 attributes_mask，保留 generic_fillattr。	fs-verity 与 statx
+C16	fs/f2fs/file.c	3802	范围操作与原子性	保留原子和固定文件的部分截断限制，厂商自动解压只用于普通压缩文件。确保 inode 锁成对处理。	原子打洞拒绝、提交和中止
+C17	fs/f2fs/file.c	3913	关闭文件计数	最后一次真正的 VFS 关闭才撤下缓存捐赠记录。内层递归清理不重复扣减计数。	去重、重开和释放
+C18	fs/f2fs/file.c	8929	写入顺序	先执行新版 f2fs_write_checks，通过后才更新不压缩标记、修改状态和去重关系。保留 generic_perform_write 单次推进文件位置。	160 次写入及去重写时分离
+C19	fs/f2fs/inode.c	530	读取 inode	保留新版读取和年龄 extent tree 初始化时点。追加 AppBoost 中止状态初始化。	重挂及预加载
+C20	fs/f2fs/inode.c	847	两条清理路径	保留缓存捐赠链表清理和内层去重 inode 减引用。两者清理的对象不同。	并发重开、撤销与删除
+C21	fs/f2fs/inode.c	962	回收锁上下文	新版 f2fs_unlock_op 接收配对的 lc。解锁后按厂商逻辑处理内层 inode 引用。	双文件去重及删除
+C22	fs/f2fs/recovery.c	295	掉电恢复信息	保留 ACK 对名称的 const 和长度处理，保留去重标记与 SEQZONE 索引回放。	普通文件非正常卸载回放，专有异常分支静态核对
+C23	fs/f2fs/segment.c	2959	SEQZONE 段初始化	把厂商辅助函数改为返回错误的私有函数。每一次分配后先释放锁，传播第一个失败结果，成功时才统计。	特性盘挂载，分配失败分支静态核对
+C24	fs/f2fs/segment.c	2987	ATGC 初始化顺序	先初始化 ATGC，成功且分区支持 SEQZONE 才分配额外日志段，不能覆盖原错误码。	反复挂载
+C25	fs/f2fs/segment.c	3559	分段与队列选取	保留 ACK 错误状态。每次块分配只取一次 CPU 分片，并按一加队列数取模；后续排队沿用同一分片。	并发、SEQZONE 随机写
+C26	fs/f2fs/segment.c	3650	分配新活动段	按实际选中的段判断和分配，同时保留 ACK 的返回值检查及失败退出。	挂载、并发写、空间压力
+C27	fs/f2fs/segment.c	3661	切换现有活动段	用 real_type 调用 change_curseg 并将返回值交给 ACK 的统一错误处理。	普通及分区分配路径
+C28	fs/f2fs/segment.c	4756	重置活动段	保留一加的热、温数据段映射，用 F2FS_NR_CPUS 表达分片宽度，再调用 ACK 的 reset_curseg_fields。	重挂、提交检查点
+C29	fs/f2fs/super.c	2259	挂载和重挂默认值	保留新版 remount 参数及其初始化边界，移入一加按分区容量开启功能的判断。保留 get_devices_new 回调。	128 MiB、36 GiB、fscrypt v2
+C30	fs/f2fs/sysfs.c	207	分区特性显示	保留 dedup 和 seqzone 展示，统一使用 sysfs_emit_at 并保留 pin_file。	运行时读取 features
+C31	fs/f2fs/sysfs.c	471	AppBoost 属性	专有字段使用明确类型读取，其他数值仍交给 ACK 的 __sbi_show_value。	写入和读取 appboost，合并与预读
+C32	include/trace/events/f2fs.h	2313	跟踪事件	完整保留 ACK 锁延迟和故障事件，再追加带配置条件的厂商去重事件。	编译、BTF、去重路径，未逐项采集跟踪事件

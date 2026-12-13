@@ -1,0 +1,7 @@
+/blank-fs.*
+/interop.*
+/disk
+/small
+/root/
+/*.log
+/suite.cpio.gz

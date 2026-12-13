@@ -1,0 +1,59 @@
+{
+  "project": "PJX110",
+  "kernel": "android14-6.1",
+  "kmi": 11,
+  "build": "PJX110_16.0.5.1301(CN01)",
+  "vendor_repository": "OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650",
+  "vendor_commit": "a7ab73a78d71452a1f3bd4c04e2f8aa9ea4ea014",
+  "vendor_tree": "24bdedc75afd2a8f67379868acec316ef124bce8",
+  "references": [
+    {
+      "version": "6.1.141",
+      "gki": "2403eaeca1017ed826b2c07594f3bb9b4bb695fb",
+      "gki_ref": "android14-6.1-2025-07_r9",
+      "gki_tree": "e28e074fa659efa10ee0fad2b3669a3501a99e16",
+      "oki_import": "eb9fdcb6a6eb0094fc1b613c07cc70a0bb5c33e3",
+      "oki_source": "5c8c927af4bd98f35e4d0bfd5a2d1fdba30f3b56",
+      "oki_tree": "4f9eed1ed3dd360ea9738248a15087f56bf5b42e",
+      "oki_branch": "oki/pjx110-1001-6.1.141",
+      "device": "OnePlus Ace 3 Pro PJX110 16.0.5.1001 CN01"
+    },
+    {
+      "version": "6.1.157",
+      "gki": "0baf70f2581d2bef029fb08cb61255e420858d10",
+      "gki_ref": "android14-6.1-2025-12_r24",
+      "gki_tree": "110689942f645fda8e7a29c61b92432ef6d33c7b",
+      "oki_import": "473d1461cbc18557499eaeb89ed25703aa07be13",
+      "oki_source": "7a7ae28e849b0f9b42b8b6fc26feebe1864bf7ac",
+      "oki_tree": "9b97f1bf4386af5cb71b191d0063d0fe7ba70e8a",
+      "oki_branch": "oki/oneplus13r-600-6.1.157",
+      "device": "OnePlus 13R CPH2645/CPH2647/CPH2691 16.0.10.600 EX01"
+    }
+  ],
+  "releases": [
+    {
+      "build": 6,
+      "variant": "legacy-f2fs",
+      "release": "6.1.194-android14-11-o-ds",
+      "oki_branch": "oki/pjx110-1301-b6",
+      "oki_commit": "112014907a005ba1ac86c20b0240caf5568754f6",
+      "oki_tree": "8fb787aa01cae74a15f6b12b7fb34f2c69d82e12",
+      "image_sha256": "5ca914f60269749cffa63f1fd0d0efb7671fa5955f9c1e7e6e654792b77c3d9d",
+      "boot_sha256": "e127e7a759be28422cad69eef3d2f8e116c107ba879686438828aab71d23ee0f"
+    },
+    {
+      "build": 7,
+      "variant": "ack-f2fs",
+      "release": "6.1.194-android14-11-o-ds-f194",
+      "oki_branch": "oki/pjx110-1301-b7",
+      "oki_commit": "03ba5ccfe3e2b48a74de5e4fe6ebdd462cd5459d",
+      "oki_tree": "2f3390bd221b31ac025d2a959ba616a81ccfaf42",
+      "image_sha256": "cea89338d6e68cae2ef2caf649f21843abc3bbea52844718b57cb72d2fc132d2",
+      "boot_sha256": "88d560fce475c0f93d65c9995503ccfe1f56a2263f74e21fbb92af839b785858"
+    }
+  ],
+  "platform_commit": "673f54acf90bbac8a0251dc916dcde08c84a85c2",
+  "platform_tree": "8ec1805094565f25e84fc4b5430506b7c398b40c",
+  "gki": "56ad3316d796018d71ae69bde83a51b3cce4c61e",
+  "gki_tree": "e64679549c58426d408513301eb7a3d7e6fe2eee"
+}
