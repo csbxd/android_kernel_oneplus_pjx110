@@ -31,9 +31,9 @@ static unsigned int count_bits(const unsigned long *addr,
 static int gc_thread_func(void *data)
 {
 	struct f2fs_sb_info *sbi = data;
-	struct f2fs_gc_kthread *gc_th = &sbi->gc_thread;
-	wait_queue_head_t *wq = &sbi->gc_thread.gc_wait_queue_head;
-	wait_queue_head_t *fggc_wq = &sbi->gc_thread.fggc_wq;
+	struct f2fs_gc_kthread *gc_th = sbi->gc_thread;
+	wait_queue_head_t *wq = &sbi->gc_thread->gc_wait_queue_head;
+	wait_queue_head_t *fggc_wq = &sbi->gc_thread->fggc_wq;
 	unsigned int wait_ms;
 	struct f2fs_gc_control gc_control = {
 		.victim_segno = NULL_SEGNO,
@@ -97,22 +97,21 @@ static int gc_thread_func(void *data)
 		if (sbi->gc_mode == GC_URGENT_HIGH ||
 				sbi->gc_mode == GC_URGENT_MID) {
 			wait_ms = gc_th->urgent_sleep_time;
-			f2fs_down_write_trace(&sbi->gc_lock, &gc_control.lc);
+			f2fs_down_write(&sbi->gc_lock);
 			goto do_gc;
 		}
 
 		if (foreground) {
-			f2fs_down_write_trace(&sbi->gc_lock, &gc_control.lc);
+			f2fs_down_write(&sbi->gc_lock);
 			goto do_gc;
-		} else if (!f2fs_down_write_trylock_trace(&sbi->gc_lock,
-							&gc_control.lc)) {
+		} else if (!f2fs_down_write_trylock(&sbi->gc_lock)) {
 			stat_other_skip_bggc_count(sbi);
 			goto next;
 		}
 
 		if (!is_idle(sbi, GC_TIME)) {
 			increase_sleep_time(gc_th, &wait_ms);
-			f2fs_up_write_trace(&sbi->gc_lock, &gc_control.lc);
+			f2fs_up_write(&sbi->gc_lock);
 			stat_io_skip_bggc_count(sbi);
 			goto next;
 		}
@@ -172,8 +171,12 @@ next:
 
 int f2fs_start_gc_thread(struct f2fs_sb_info *sbi)
 {
-	struct f2fs_gc_kthread *gc_th = &sbi->gc_thread;
+	struct f2fs_gc_kthread *gc_th;
 	dev_t dev = sbi->sb->s_bdev->bd_dev;
+
+	gc_th = f2fs_kmalloc(sbi, sizeof(struct f2fs_gc_kthread), GFP_KERNEL);
+	if (!gc_th)
+		return -ENOMEM;
 
 	gc_th->urgent_sleep_time = DEF_GC_THREAD_URGENT_SLEEP_TIME;
 	gc_th->min_sleep_time = DEF_GC_THREAD_MIN_SLEEP_TIME;
@@ -182,32 +185,32 @@ int f2fs_start_gc_thread(struct f2fs_sb_info *sbi)
 
 	gc_th->gc_wake = false;
 
-	init_waitqueue_head(&gc_th->gc_wait_queue_head);
-	init_waitqueue_head(&gc_th->fggc_wq);
-	gc_th->f2fs_gc_task = kthread_run(gc_thread_func, sbi,
+	sbi->gc_thread = gc_th;
+	init_waitqueue_head(&sbi->gc_thread->gc_wait_queue_head);
+	init_waitqueue_head(&sbi->gc_thread->fggc_wq);
+	sbi->gc_thread->f2fs_gc_task = kthread_run(gc_thread_func, sbi,
 			"f2fs_gc-%u:%u", MAJOR(dev), MINOR(dev));
 	if (IS_ERR(gc_th->f2fs_gc_task)) {
 		int err = PTR_ERR(gc_th->f2fs_gc_task);
 
-		gc_th->f2fs_gc_task = NULL;
+		kfree(gc_th);
+		sbi->gc_thread = NULL;
 		return err;
 	}
 
-	set_user_nice(gc_th->f2fs_gc_task,
-			PRIO_TO_NICE(sbi->critical_task_priority));
 	return 0;
 }
 
 void f2fs_stop_gc_thread(struct f2fs_sb_info *sbi)
 {
-	struct f2fs_gc_kthread *gc_th = &sbi->gc_thread;
+	struct f2fs_gc_kthread *gc_th = sbi->gc_thread;
 
-	if (!gc_th->f2fs_gc_task)
+	if (!gc_th)
 		return;
-
 	kthread_stop(gc_th->f2fs_gc_task);
-	gc_th->f2fs_gc_task = NULL;
 	wake_up_all(&gc_th->fggc_wq);
+	kfree(gc_th);
+	sbi->gc_thread = NULL;
 }
 
 static int select_gc_type(struct f2fs_sb_info *sbi, int gc_type)
@@ -1170,8 +1173,8 @@ static bool is_alive(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 static int ra_data_block(struct inode *inode, pgoff_t index)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
-	struct address_space *mapping = inode->i_mapping;
-	struct inode *atomic_inode = NULL;
+	struct address_space *mapping = f2fs_is_cow_file(inode) ?
+				F2FS_I(inode)->atomic_inode->i_mapping : inode->i_mapping;
 	struct dnode_of_data dn;
 	struct page *page;
 	struct f2fs_io_info fio = {
@@ -1185,24 +1188,11 @@ static int ra_data_block(struct inode *inode, pgoff_t index)
 		.in_list = 0,
 		.retry = 0,
 	};
-	int err = 0;
-
-	f2fs_down_read(&F2FS_I(inode)->i_sem);
-	if (f2fs_is_cow_file(inode)) {
-		atomic_inode = igrab(F2FS_I(inode)->atomic_inode);
-		if (!atomic_inode) {
-			f2fs_up_read(&F2FS_I(inode)->i_sem);
-			return -EBUSY;
-		}
-		mapping = atomic_inode->i_mapping;
-	}
-	f2fs_up_read(&F2FS_I(inode)->i_sem);
+	int err;
 
 	page = f2fs_grab_cache_page(mapping, index, true);
-	if (!page) {
-		err = -ENOMEM;
-		goto out_iput;
-	}
+	if (!page)
+		return -ENOMEM;
 
 	if (f2fs_lookup_read_extent_cache_block(inode, index,
 						&dn.data_blkaddr)) {
@@ -1252,9 +1242,6 @@ got_it:
 		goto put_page;
 	}
 
-	if (PageUptodate(fio.encrypted_page))
-		goto put_encrypted_page;
-
 	err = f2fs_submit_page_bio(&fio);
 	if (err)
 		goto put_encrypted_page;
@@ -1264,16 +1251,11 @@ got_it:
 	f2fs_update_iostat(sbi, inode, FS_DATA_READ_IO, F2FS_BLKSIZE);
 	f2fs_update_iostat(sbi, NULL, FS_GDATA_READ_IO, F2FS_BLKSIZE);
 
-	if (atomic_inode)
-		iput(atomic_inode);
 	return 0;
 put_encrypted_page:
 	f2fs_put_page(fio.encrypted_page, 1);
 put_page:
 	f2fs_put_page(page, 1);
-out_iput:
-	if (atomic_inode)
-		iput(atomic_inode);
 	return err;
 }
 
@@ -1284,8 +1266,8 @@ out_iput:
 static int move_data_block(struct inode *inode, block_t bidx,
 				int gc_type, unsigned int segno, int off)
 {
-	struct address_space *mapping = inode->i_mapping;
-	struct inode *atomic_inode = NULL;
+	struct address_space *mapping = f2fs_is_cow_file(inode) ?
+				F2FS_I(inode)->atomic_inode->i_mapping : inode->i_mapping;
 	struct f2fs_io_info fio = {
 		.sbi = F2FS_I_SB(inode),
 		.ino = inode->i_ino,
@@ -1308,23 +1290,10 @@ static int move_data_block(struct inode *inode, block_t bidx,
 				(fio.sbi->gc_mode != GC_URGENT_HIGH) ?
 				CURSEG_ALL_DATA_ATGC : CURSEG_COLD_DATA;
 
-	f2fs_down_read(&F2FS_I(inode)->i_sem);
-	if (f2fs_is_cow_file(inode)) {
-		atomic_inode = igrab(F2FS_I(inode)->atomic_inode);
-		if (!atomic_inode) {
-			f2fs_up_read(&F2FS_I(inode)->i_sem);
-			return -EBUSY;
-		}
-		mapping = atomic_inode->i_mapping;
-	}
-	f2fs_up_read(&F2FS_I(inode)->i_sem);
-
 	/* do not read out */
 	page = f2fs_grab_cache_page(mapping, bidx, false);
-	if (!page) {
-		err = -ENOMEM;
-		goto out_iput;
-	}
+	if (!page)
+		return -ENOMEM;
 
 	if (!check_valid_map(F2FS_I_SB(inode), segno, off)) {
 		err = -ENOENT;
@@ -1399,8 +1368,9 @@ static int move_data_block(struct inode *inode, block_t bidx,
 	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
 
 	/* allocate block address */
+
 	err = f2fs_allocate_data_block(fio.sbi, NULL, fio.old_blkaddr, &newaddr,
-				&sum, type, NULL);
+				&sum, type, NULL, 0);
 	if (err) {
 		f2fs_put_page(mpage, 1);
 		/* filesystem should shutdown, no need to recovery block */
@@ -1457,9 +1427,6 @@ put_out:
 	f2fs_put_dnode(&dn);
 out:
 	f2fs_put_page(page, 1);
-out_iput:
-	if (atomic_inode)
-		iput(atomic_inode);
 	return err;
 }
 
@@ -1608,16 +1575,6 @@ next_step:
 
 			if (is_bad_inode(inode) ||
 					special_file(inode->i_mode)) {
-				iput(inode);
-				continue;
-			}
-
-			if (f2fs_has_inline_data(inode)) {
-				set_sbi_flag(sbi, SBI_NEED_FSCK);
-				f2fs_err(sbi,
-					"inode %lx has both inline_data flag and "
-					"data block, nid=%u, ofs_in_node=%u",
-					inode->i_ino, dni.nid, ofs_in_node);
 				iput(inode);
 				continue;
 			}
@@ -1788,13 +1745,6 @@ static int do_garbage_collect(struct f2fs_sb_info *sbi,
 					GET_SUM_BLOCK(sbi, segno));
 		f2fs_put_page(sum_page, 0);
 
-		if (IS_CURSEC(sbi, GET_SEC_FROM_SEG(sbi, segno))) {
-			f2fs_err(sbi, "%s: segment %u is used by log",
-							__func__, segno);
-			f2fs_bug_on(sbi, 1);
-			goto skip;
-		}
-
 		if (get_valid_blocks(sbi, segno, false) == 0)
 			goto freed;
 		if (gc_type == BG_GC && __is_large_section(sbi) &&
@@ -1805,7 +1755,7 @@ static int do_garbage_collect(struct f2fs_sb_info *sbi,
 
 		sum = page_address(sum_page);
 		if (type != GET_SUM_TYPE((&sum->footer))) {
-			f2fs_err(sbi, "Inconsistent segment (%u) type [%d, %d] in SIT and SSA",
+			f2fs_err(sbi, "Inconsistent segment (%u) type [%d, %d] in SSA and SIT",
 				 segno, type, GET_SUM_TYPE((&sum->footer)));
 			set_sbi_flag(sbi, SBI_NEED_FSCK);
 			f2fs_stop_checkpoint(sbi, false,
@@ -1984,7 +1934,7 @@ stop:
 				reserved_segments(sbi),
 				prefree_segments(sbi));
 
-	f2fs_up_write_trace(&sbi->gc_lock, &gc_control->lc);
+	f2fs_up_write(&sbi->gc_lock);
 
 	put_gc_inode(&gc_list);
 
@@ -2035,73 +1985,11 @@ void f2fs_build_gc_manager(struct f2fs_sb_info *sbi)
 	init_atgc_management(sbi);
 }
 
-int f2fs_gc_range(struct f2fs_sb_info *sbi,
-		unsigned int start_seg, unsigned int end_seg,
-		bool dry_run, unsigned int dry_run_sections, bool lock)
-{
-	struct f2fs_lock_context lc;
-	unsigned int segno;
-	unsigned int gc_secs = dry_run_sections;
-
-	if (unlikely(f2fs_cp_error(sbi)))
-		return -EIO;
-
-	for (segno = start_seg; segno <= end_seg; segno += sbi->segs_per_sec) {
-		struct gc_inode_list gc_list = {
-			.ilist = LIST_HEAD_INIT(gc_list.ilist),
-			.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
-		};
-		int err = 0;
-
-		if (lock)
-			f2fs_down_write_trace(&sbi->gc_lock, &lc);
-
-		/*
-		 * avoid migrating empty section, as it can be allocated by
-		 * log in parallel.
-		 */
-		if (!get_valid_blocks(sbi, segno, true))
-			goto next;
-
-		if (IS_CURSEC(sbi, GET_SEC_FROM_SEG(sbi, segno)))
-			goto next;
-
-		do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
-		put_gc_inode(&gc_list);
-
-		/* reset all pinned status during fggc */
-		f2fs_unpin_all_sections(sbi, true);
-
-		if (!dry_run && get_valid_blocks(sbi, segno, true)) {
-			err = -EAGAIN;
-			goto next;
-		}
-		if (dry_run && dry_run_sections &&
-			!get_valid_blocks(sbi, segno, true)) {
-			--gc_secs;
-			goto next;
-		}
-
-		if (fatal_signal_pending(current))
-			err = -ERESTARTSYS;
-next:
-		if (lock)
-			f2fs_up_write_trace(&sbi->gc_lock, &lc);
-		if (err)
-			return err;
-		if (dry_run && dry_run_sections && !gc_secs)
-			return 0;
-	}
-
-	return 0;
-}
-
 static int free_segment_range(struct f2fs_sb_info *sbi,
-				unsigned int secs, bool dry_run)
+				unsigned int secs, bool gc_only)
 {
-	unsigned int secno, next_inuse, start, end, end_secno;
+	unsigned int segno, next_inuse, start, end;
 	struct cp_control cpc = { CP_RESIZE, 0, 0, 0 };
-	unsigned int freed_secs = 0;
 	int gc_mode, gc_type;
 	int err = 0;
 	int type;
@@ -2110,7 +1998,6 @@ static int free_segment_range(struct f2fs_sb_info *sbi,
 	MAIN_SECS(sbi) -= secs;
 	start = MAIN_SECS(sbi) * sbi->segs_per_sec;
 	end = MAIN_SEGS(sbi) - 1;
-	end_secno = GET_SEC_FROM_SEG(sbi, end);
 
 	mutex_lock(&DIRTY_I(sbi)->seglist_lock);
 	for (gc_mode = 0; gc_mode < MAX_GC_POLICY; gc_mode++)
@@ -2122,24 +2009,30 @@ static int free_segment_range(struct f2fs_sb_info *sbi,
 			sbi->next_victim_seg[gc_type] = NULL_SEGNO;
 	mutex_unlock(&DIRTY_I(sbi)->seglist_lock);
 
-	spin_lock(&FREE_I(sbi)->segmap_lock);
-	for (secno = MAIN_SECS(sbi); secno <= end_secno; secno++) {
-		if (!test_bit(secno, FREE_I(sbi)->free_secmap))
-			freed_secs++;
-	}
-	FREE_I(sbi)->free_sections -= freed_secs;
-	spin_unlock(&FREE_I(sbi)->segmap_lock);
-
 	/* Move out cursegs from the target range */
-	for (type = CURSEG_HOT_DATA; type < NR_CURSEG_TYPE; type++) {
-		err = f2fs_allocate_segment_for_resize(sbi, type, start, end);
-		if (err)
-			goto out;
-	}
+	for (type = CURSEG_HOT_DATA; type < NR_CURSEG_PERSIST_TYPE; type++)
+		f2fs_allocate_segment_for_resize(sbi, type, start, end);
 
 	/* do GC to move out valid blocks in the range */
-	err = f2fs_gc_range(sbi, start, end, dry_run, 0, false);
-	if (err || dry_run)
+	for (segno = start; segno <= end; segno += sbi->segs_per_sec) {
+		struct gc_inode_list gc_list = {
+			.ilist = LIST_HEAD_INIT(gc_list.ilist),
+			.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
+		};
+
+		do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
+		put_gc_inode(&gc_list);
+
+		if (!gc_only && get_valid_blocks(sbi, segno, true)) {
+			err = -EAGAIN;
+			goto out;
+		}
+		if (fatal_signal_pending(current)) {
+			err = -ERESTARTSYS;
+			goto out;
+		}
+	}
+	if (gc_only)
 		goto out;
 
 	err = f2fs_write_checkpoint(sbi, &cpc);
@@ -2153,9 +2046,6 @@ static int free_segment_range(struct f2fs_sb_info *sbi,
 		f2fs_bug_on(sbi, 1);
 	}
 out:
-	spin_lock(&FREE_I(sbi)->segmap_lock);
-	FREE_I(sbi)->free_sections += freed_secs;
-	spin_unlock(&FREE_I(sbi)->segmap_lock);
 	MAIN_SECS(sbi) += secs;
 	return err;
 }
@@ -2203,7 +2093,6 @@ static void update_fs_metadata(struct f2fs_sb_info *sbi, int secs)
 	SM_I(sbi)->segment_count = (int)SM_I(sbi)->segment_count + segs;
 	MAIN_SEGS(sbi) = (int)MAIN_SEGS(sbi) + segs;
 	MAIN_SECS(sbi) += secs;
-	f2fs_adjust_pinned_area_boundary(sbi);
 	FREE_I(sbi)->free_sections = (int)FREE_I(sbi)->free_sections + secs;
 	FREE_I(sbi)->free_segments = (int)FREE_I(sbi)->free_segments + segs;
 	F2FS_CKPT(sbi)->user_block_count = cpu_to_le64(user_block_count + blks);
@@ -2227,10 +2116,7 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	struct f2fs_sb_info *sbi = F2FS_I_SB(file_inode(filp));
 	__u64 old_block_count, shrunk_blocks;
 	struct cp_control cpc = { CP_RESIZE, 0, 0, 0 };
-	struct f2fs_lock_context lc;
-	struct f2fs_lock_context glc;
-	struct f2fs_lock_context clc;
-	unsigned int secs, old_tail;
+	unsigned int secs;
 	int err = 0;
 	__u32 rem;
 
@@ -2273,13 +2159,13 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	secs = div_u64(shrunk_blocks, BLKS_PER_SEC(sbi));
 
 	/* stop other GC */
-	if (!f2fs_down_write_trylock_trace(&sbi->gc_lock, &glc)) {
+	if (!f2fs_down_write_trylock(&sbi->gc_lock)) {
 		err = -EAGAIN;
 		goto out_drop_write;
 	}
 
 	/* stop CP to protect MAIN_SEC in free_segment_range */
-	f2fs_lock_op(sbi, &lc);
+	f2fs_lock_op(sbi);
 
 	spin_lock(&sbi->stat_lock);
 	if (shrunk_blocks + valid_user_blocks(sbi) +
@@ -2294,8 +2180,8 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	err = free_segment_range(sbi, secs, true);
 
 out_unlock:
-	f2fs_unlock_op(sbi, &lc);
-	f2fs_up_write_trace(&sbi->gc_lock, &glc);
+	f2fs_unlock_op(sbi);
+	f2fs_up_write(&sbi->gc_lock);
 out_drop_write:
 	mnt_drop_write_file(filp);
 	if (err)
@@ -2310,8 +2196,8 @@ out_drop_write:
 		return -EROFS;
 	}
 
-	f2fs_down_write_trace(&sbi->gc_lock, &glc);
-	f2fs_down_write_trace(&sbi->cp_global_sem, &clc);
+	f2fs_down_write(&sbi->gc_lock);
+	f2fs_down_write(&sbi->cp_global_sem);
 
 	spin_lock(&sbi->stat_lock);
 	if (shrunk_blocks + valid_user_blocks(sbi) +
@@ -2327,7 +2213,7 @@ out_drop_write:
 	set_sbi_flag(sbi, SBI_IS_RESIZEFS);
 	err = free_segment_range(sbi, secs, false);
 	if (err)
-		goto recover_user_blocks;
+		goto recover_out;
 
 	update_sb_metadata(sbi, -secs);
 
@@ -2337,35 +2223,29 @@ out_drop_write:
 		goto recover_out;
 	}
 
-	old_tail = F2FS_OPTION(sbi).resizable_tail_secno;
-	F2FS_OPTION(sbi).resizable_tail_secno -= min(old_tail, secs);
 	update_fs_metadata(sbi, -secs);
 	clear_sbi_flag(sbi, SBI_IS_RESIZEFS);
 	set_sbi_flag(sbi, SBI_IS_DIRTY);
 
 	err = f2fs_write_checkpoint(sbi, &cpc);
 	if (err) {
-		F2FS_OPTION(sbi).resizable_tail_secno = old_tail;
 		update_fs_metadata(sbi, secs);
 		update_sb_metadata(sbi, secs);
 		f2fs_commit_super(sbi, false);
 	}
 recover_out:
-	if (err) {
-		f2fs_bug_on(sbi, err == -EAGAIN);
-		set_sbi_flag(sbi, SBI_NEED_FSCK);
-		f2fs_err(sbi, "resize_fs failed, should run fsck to repair!");
-	}
-recover_user_blocks:
 	clear_sbi_flag(sbi, SBI_IS_RESIZEFS);
 	if (err) {
+		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		f2fs_err(sbi, "resize_fs failed, should run fsck to repair!");
+
 		spin_lock(&sbi->stat_lock);
 		sbi->user_block_count += shrunk_blocks;
 		spin_unlock(&sbi->stat_lock);
 	}
 out_err:
-	f2fs_up_write_trace(&sbi->cp_global_sem, &clc);
-	f2fs_up_write_trace(&sbi->gc_lock, &glc);
+	f2fs_up_write(&sbi->cp_global_sem);
+	f2fs_up_write(&sbi->gc_lock);
 	thaw_super(sbi->sb);
 	return err;
 }

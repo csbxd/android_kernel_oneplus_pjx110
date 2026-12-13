@@ -28,7 +28,6 @@
 #include "segment.h"
 #include "iostat.h"
 #include <trace/events/f2fs.h>
-#include <trace/hooks/fs.h>
 
 #define NUM_PREALLOC_POST_READ_CTXS	128
 
@@ -99,13 +98,20 @@ enum bio_post_read_step {
 #endif
 #ifdef CONFIG_F2FS_FS_COMPRESSION
 	STEP_DECOMPRESS	= BIT(1),
+	STEP_DECOMPRESS_FIXED_OUTPUT = BIT(3),
 #else
 	STEP_DECOMPRESS	= 0,	/* compile out the decompression-related code */
+	STEP_DECOMPRESS_FIXED_OUTPUT = 0,
 #endif
 #ifdef CONFIG_FS_VERITY
 	STEP_VERITY	= BIT(2),
 #else
 	STEP_VERITY	= 0,	/* compile out the verity-related code */
+#endif
+#ifdef CONFIG_F2FS_FS_DEDUP
+	STEP_READ_ACCOUNT = BIT(4),
+#else
+	STEP_READ_ACCOUNT = 0,
 #endif
 };
 
@@ -121,6 +127,9 @@ struct bio_post_read_ctx {
 	 */
 	bool decompression_attempted;
 	block_t fs_blkaddr;
+#ifdef CONFIG_F2FS_FS_DEDUP
+	struct inode *inode;
+#endif
 };
 
 /*
@@ -143,6 +152,15 @@ static void f2fs_finish_read_bio(struct bio *bio, bool in_task)
 	struct bvec_iter_all iter_all;
 	struct bio_post_read_ctx *ctx = bio->bi_private;
 
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (ctx && (ctx->enabled_steps & STEP_READ_ACCOUNT))
+		inode_dec_read_io(ctx->inode);
+#endif
+
+	/*
+	 * Update and unlock the bio's pagecache pages, and put the
+	 * decompression context for any compressed pages.
+	 */
 	bio_for_each_segment_all(bv, bio, iter_all) {
 		struct page *page = bv->bv_page;
 
@@ -172,7 +190,8 @@ static void f2fs_verify_bio(struct work_struct *work)
 	struct bio_post_read_ctx *ctx =
 		container_of(work, struct bio_post_read_ctx, work);
 	struct bio *bio = ctx->bio;
-	bool may_have_compressed_pages = (ctx->enabled_steps & STEP_DECOMPRESS);
+	bool may_have_compressed_pages = (ctx->enabled_steps &
+			(STEP_DECOMPRESS | STEP_DECOMPRESS_FIXED_OUTPUT));
 
 	/*
 	 * fsverity_verify_bio() may call readahead() again, and while verity
@@ -269,18 +288,88 @@ static void f2fs_handle_step_decompress(struct bio_post_read_ctx *ctx,
 		ctx->enabled_steps &= ~STEP_VERITY;
 }
 
+#ifdef CONFIG_F2FS_FS_DEDUP
+/*
+ * This function copy from fscrypt_decrypt_pagecache_blocks.
+ *
+ * The inode is a FI_DEDUPED inode. It should be consistent with
+ * the issuer to avoid geting incorrect crypt info during dedup or revoke.
+ */
+static int f2fs_fscrypt_decrypt_pagecache_blocks(struct page *page, unsigned int len,
+				     unsigned int offs, struct inode *inode)
+{
+	const unsigned int blockbits = inode->i_blkbits;
+	const unsigned int blocksize = 1 << blockbits;
+	u64 lblk_num = ((u64)page->index << (PAGE_SHIFT - blockbits)) +
+		       (offs >> blockbits);
+	unsigned int i;
+	int err = 0;
+
+	if (WARN_ON_ONCE(!PageLocked(page))) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offs, blocksize))) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	for (i = offs; i < offs + len; lblk_num++) {
+		err = fscrypt_encrypt_block_inplace(inode, page,
+				blocksize, i, lblk_num, GFP_NOFS);
+		i += blocksize;
+		if (err)
+			goto out;
+	}
+out:
+	return err;
+}
+
+/*
+ * copy from fscrypt_decrypt_bio, but may use inner inode
+ */
+static bool f2fs_fscrypt_decrypt_bio(struct bio *bio, struct inode *inode)
+{
+	struct bio_vec *bv;
+	struct bvec_iter_all iter_all;
+
+	bio_for_each_segment_all(bv, bio, iter_all) {
+		struct page *page = bv->bv_page;
+		int ret = f2fs_fscrypt_decrypt_pagecache_blocks(page, bv->bv_len,
+							   bv->bv_offset, inode);
+		if (ret) {
+			SetPageError(page);
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
 static void f2fs_post_read_work(struct work_struct *work)
 {
 	struct bio_post_read_ctx *ctx =
 		container_of(work, struct bio_post_read_ctx, work);
 	struct bio *bio = ctx->bio;
+	bool ret = true;
 
-	if ((ctx->enabled_steps & STEP_DECRYPT) && !fscrypt_decrypt_bio(bio)) {
-		f2fs_finish_read_bio(bio, true);
-		return;
+	if (ctx->enabled_steps & STEP_DECRYPT) {
+#ifdef CONFIG_F2FS_FS_DEDUP
+		if ((ctx->enabled_steps & STEP_READ_ACCOUNT) && ctx->inode)
+			ret = f2fs_fscrypt_decrypt_bio(ctx->bio, ctx->inode);
+		else
+			ret = fscrypt_decrypt_bio(ctx->bio);
+#else
+		ret = fscrypt_decrypt_bio(ctx->bio);
+#endif
+		if(!ret) {
+			f2fs_finish_read_bio(bio, true);
+			return;
+		}
 	}
 
-	if (ctx->enabled_steps & STEP_DECOMPRESS)
+	if (ctx->enabled_steps & (STEP_DECOMPRESS | STEP_DECOMPRESS_FIXED_OUTPUT))
 		f2fs_handle_step_decompress(ctx, true);
 
 	f2fs_verify_and_finish_bio(bio, true);
@@ -290,8 +379,7 @@ static void f2fs_read_end_io(struct bio *bio)
 {
 	struct f2fs_sb_info *sbi = F2FS_P_SB(bio_first_page_all(bio));
 	struct bio_post_read_ctx *ctx;
-	bool intask = !(IS_ENABLED(CONFIG_PREEMPTION) && rcu_preempt_depth()) &&
-		IS_ENABLED(CONFIG_PREEMPT_COUNT) && preemptible();
+	bool intask = in_task() && !irqs_disabled();
 
 	iostat_update_and_unbind_ctx(bio);
 	ctx = bio->bi_private;
@@ -306,11 +394,14 @@ static void f2fs_read_end_io(struct bio *bio)
 
 	if (ctx) {
 		unsigned int enabled_steps = ctx->enabled_steps &
-					(STEP_DECRYPT | STEP_DECOMPRESS);
+					(STEP_DECRYPT | STEP_DECOMPRESS |
+					 STEP_DECOMPRESS_FIXED_OUTPUT);
 
 		/*
 		 * If we have only decompression step between decompression and
 		 * decrypt, we don't need post processing for this.
+		 * fixed-output should not decompress in irq, since it needs to
+		 * do allocating and mapping.
 		 */
 		if (enabled_steps == STEP_DECOMPRESS &&
 				!f2fs_low_mem_mode(sbi)) {
@@ -370,22 +461,16 @@ static void f2fs_write_end_io(struct bio *bio)
 
 		f2fs_bug_on(sbi, page->mapping == NODE_MAPPING(sbi) &&
 					page->index != nid_of_node(page));
-		if (f2fs_in_warm_node_list(sbi, page))
-			f2fs_del_fsync_node_entry(sbi, page);
 
 		dec_page_count(sbi, type);
-
-		/*
-		 * we should access sbi before end_page_writeback() to
-		 * avoid racing w/ kill_f2fs_super()
-		 */
-		if (type == F2FS_WB_CP_DATA && !get_pages(sbi, type) &&
-				wq_has_sleeper(&sbi->cp_wait))
-			wake_up(&sbi->cp_wait);
-
+		if (f2fs_in_warm_node_list(sbi, page))
+			f2fs_del_fsync_node_entry(sbi, page);
 		clear_page_private_gcing(page);
 		end_page_writeback(page);
 	}
+	if (!get_pages(sbi, F2FS_WB_CP_DATA) &&
+				wq_has_sleeper(&sbi->cp_wait))
+		wake_up(&sbi->cp_wait);
 
 	bio_put(bio);
 }
@@ -499,30 +584,52 @@ static void f2fs_set_bio_crypt_ctx(struct bio *bio, const struct inode *inode,
 				  const struct f2fs_io_info *fio,
 				  gfp_t gfp_mask)
 {
+	struct inode *inner = NULL, *outer = (struct inode*)inode;
+
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if(is_inode_flag_set(outer, FI_SNAPSHOT_PREPARED))
+		inner = get_inner_inode(outer);
+#endif
 	/*
 	 * The f2fs garbage collector sets ->encrypted_page when it wants to
 	 * read/write raw data without encryption.
 	 */
 	if (!fio || !fio->encrypted_page)
-		fscrypt_set_bio_crypt_ctx(bio, inode, first_idx, gfp_mask);
-	else if (fscrypt_inode_should_skip_dm_default_key(inode))
+		fscrypt_set_bio_crypt_ctx(bio, inner ? :inode, first_idx, gfp_mask);
+	else if (fscrypt_inode_should_skip_dm_default_key(inner ? :inode))
 		bio_set_skip_dm_default_key(bio);
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (inner)
+		put_inner_inode(inner);
+#endif
 }
 
 static bool f2fs_crypt_mergeable_bio(struct bio *bio, const struct inode *inode,
 				     pgoff_t next_idx,
 				     const struct f2fs_io_info *fio)
 {
+	bool ret;
+	struct inode *inner = NULL, *outer = (struct inode*)inode;
+
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if(is_inode_flag_set(outer, FI_SNAPSHOT_PREPARED))
+		inner = get_inner_inode(outer);
+#endif
 	/*
 	 * The f2fs garbage collector sets ->encrypted_page when it wants to
 	 * read/write raw data without encryption.
 	 */
 	if (fio && fio->encrypted_page)
-		return !bio_has_crypt_ctx(bio) &&
+		ret = !bio_has_crypt_ctx(bio) &&
 			(bio_should_skip_dm_default_key(bio) ==
-			 fscrypt_inode_should_skip_dm_default_key(inode));
-
-	return fscrypt_mergeable_bio(bio, inode, next_idx);
+			 fscrypt_inode_should_skip_dm_default_key(inner ? :inode));
+	else
+		ret = fscrypt_mergeable_bio(bio, inner ? :inode, next_idx);
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (inner)
+		put_inner_inode(inner);
+#endif
+	return ret;
 }
 
 void f2fs_submit_read_bio(struct f2fs_sb_info *sbi, struct bio *bio,
@@ -532,7 +639,6 @@ void f2fs_submit_read_bio(struct f2fs_sb_info *sbi, struct bio *bio,
 	trace_f2fs_submit_read_bio(sbi->sb, type, bio);
 
 	iostat_update_submit_ctx(bio, type);
-	trace_android_vh_f2fs_iostat_submit(sbi->sb, type, bio);
 	submit_bio(bio);
 }
 
@@ -583,7 +689,6 @@ static void f2fs_submit_write_bio(struct f2fs_sb_info *sbi, struct bio *bio,
 
 	trace_f2fs_submit_write_bio(sbi->sb, type, bio);
 	iostat_update_submit_ctx(bio, type);
-	trace_android_vh_f2fs_iostat_submit(sbi->sb, type, bio);
 	submit_bio(bio);
 }
 
@@ -649,6 +754,11 @@ int f2fs_init_write_merge_io(struct f2fs_sb_info *sbi)
 		int n = (i == META) ? 1 : NR_TEMP_TYPE;
 		int j;
 
+#ifdef CONFIG_F2FS_SEQZONE
+		if (f2fs_sb_has_seqzone(sbi) && i == DATA)
+			n = 2 * F2FS_NR_CPUS + 1; /* 8 hot 8 warm 1 cold */
+#endif
+
 		sbi->write_io[i] = f2fs_kmalloc(sbi,
 				array_size(n, sizeof(struct f2fs_bio_info)),
 				GFP_KERNEL);
@@ -656,8 +766,7 @@ int f2fs_init_write_merge_io(struct f2fs_sb_info *sbi)
 			return -ENOMEM;
 
 		for (j = HOT; j < n; j++) {
-			init_f2fs_rwsem_trace(&sbi->write_io[i][j].io_rwsem,
-					sbi, LOCK_NAME_IO_RWSEM);
+			init_f2fs_rwsem(&sbi->write_io[i][j].io_rwsem);
 			sbi->write_io[i][j].sbi = sbi;
 			sbi->write_io[i][j].bio = NULL;
 			spin_lock_init(&sbi->write_io[i][j].io_lock);
@@ -680,9 +789,8 @@ static void __f2fs_submit_merged_write(struct f2fs_sb_info *sbi,
 {
 	enum page_type btype = PAGE_TYPE_OF_BIO(type);
 	struct f2fs_bio_info *io = sbi->write_io[btype] + temp;
-	struct f2fs_lock_context lc;
 
-	f2fs_down_write_trace(&io->io_rwsem, &lc);
+	f2fs_down_write(&io->io_rwsem);
 
 	if (!io->bio)
 		goto unlock_out;
@@ -696,7 +804,7 @@ static void __f2fs_submit_merged_write(struct f2fs_sb_info *sbi,
 	}
 	__submit_merged_bio(io);
 unlock_out:
-	f2fs_up_write_trace(&io->io_rwsem, &lc);
+	f2fs_up_write(&io->io_rwsem);
 }
 
 static void __submit_merged_write_cond(struct f2fs_sb_info *sbi,
@@ -705,16 +813,21 @@ static void __submit_merged_write_cond(struct f2fs_sb_info *sbi,
 {
 	enum temp_type temp;
 	bool ret = true;
+	int sum = NR_TEMP_TYPE;
 
-	for (temp = HOT; temp < NR_TEMP_TYPE; temp++) {
-		if (!force)	{
+#ifdef CONFIG_F2FS_SEQZONE
+	if (f2fs_sb_has_seqzone(sbi) && type == DATA)
+		sum = 2 * F2FS_NR_CPUS + 1;
+#endif
+
+	for (temp = HOT; temp < sum; temp++) {
+		if (!force) {
 			enum page_type btype = PAGE_TYPE_OF_BIO(type);
 			struct f2fs_bio_info *io = sbi->write_io[btype] + temp;
-			struct f2fs_lock_context lc;
 
-			f2fs_down_read_trace(&io->io_rwsem, &lc);
+			f2fs_down_read(&io->io_rwsem);
 			ret = __has_merged_page(io->bio, inode, page, ino);
-			f2fs_up_read_trace(&io->io_rwsem, &lc);
+			f2fs_up_read(&io->io_rwsem);
 		}
 		if (ret)
 			__f2fs_submit_merged_write(sbi, type, temp);
@@ -744,6 +857,16 @@ void f2fs_flush_merged_writes(struct f2fs_sb_info *sbi)
 	f2fs_submit_merged_write(sbi, META);
 }
 
+#ifdef CONFIG_F2FS_SEQZONE
+static noinline u32 get_seqzone_index(struct inode *inode, pgoff_t index);
+
+void f2fs_seqzone_fio_check(struct f2fs_io_info *fio)
+{
+	f2fs_bug_on(fio->sbi, !f2fs_seqzone_file(fio->page->mapping->host));
+	f2fs_bug_on(fio->sbi, fio->encrypted_page);
+}
+#endif
+
 /*
  * Fill the locked page with data located in the block address.
  * A caller needs to unlock the page on failure.
@@ -765,10 +888,19 @@ int f2fs_submit_page_bio(struct f2fs_io_info *fio)
 
 	/* Allocate a new bio */
 	bio = __bio_alloc(fio, 1);
+#ifdef CONFIG_F2FS_SEQZONE
+	if (fio->use_seqzone) {
+		f2fs_seqzone_fio_check(fio);
+		f2fs_bug_on(fio->sbi, fio->seqzone_index == SEQZONE_ADDR);
+	}
 
 	f2fs_set_bio_crypt_ctx(bio, fio->page->mapping->host,
+			       fio->use_seqzone ? fio->seqzone_index : fio->page->index,
+			       fio, GFP_NOIO);
+#else
+	f2fs_set_bio_crypt_ctx(bio, fio->page->mapping->host,
 			       fio->page->index, fio, GFP_NOIO);
-
+#endif
 	if (bio_add_page(bio, page, PAGE_SIZE, 0) < PAGE_SIZE) {
 		bio_put(bio);
 		return -EFAULT;
@@ -830,7 +962,14 @@ static bool io_is_mergeable(struct f2fs_sb_info *sbi, struct bio *bio,
 static void add_bio_entry(struct f2fs_sb_info *sbi, struct bio *bio,
 				struct page *page, enum temp_type temp)
 {
+	/* ipu bio add to #0 bio cache */
+#ifdef CONFIG_F2FS_SEQZONE
+	struct f2fs_bio_info *io = f2fs_sb_has_seqzone(sbi) ?
+		sbi->write_io[DATA] + temp * F2FS_NR_CPUS :
+		sbi->write_io[DATA] + temp;
+#else
 	struct f2fs_bio_info *io = sbi->write_io[DATA] + temp;
+#endif
 	struct bio_entry *be;
 
 	be = f2fs_kmem_cache_alloc(bio_entry_slab, GFP_NOFS, true, NULL);
@@ -859,8 +998,21 @@ static int add_ipu_page(struct f2fs_io_info *fio, struct bio **bio,
 	bool found = false;
 	int ret = -EAGAIN;
 
+#ifdef CONFIG_F2FS_SEQZONE
+	if (fio->use_seqzone) {
+		f2fs_seqzone_fio_check(fio);
+		f2fs_bug_on(sbi, fio->seqzone_index == SEQZONE_ADDR);
+	}
+#endif
+
 	for (temp = HOT; temp < NR_TEMP_TYPE && !found; temp++) {
+#ifdef CONFIG_F2FS_SEQZONE
+		struct f2fs_bio_info *io = f2fs_sb_has_seqzone(sbi) ?
+			sbi->write_io[DATA] + temp * F2FS_NR_CPUS :
+			sbi->write_io[DATA] + temp;
+#else
 		struct f2fs_bio_info *io = sbi->write_io[DATA] + temp;
+#endif
 		struct list_head *head = &io->bio_list;
 		struct bio_entry *be;
 
@@ -874,6 +1026,17 @@ static int add_ipu_page(struct f2fs_io_info *fio, struct bio **bio,
 			f2fs_bug_on(sbi, !page_is_mergeable(sbi, *bio,
 							    *fio->last_block,
 							    fio->new_blkaddr));
+#ifdef CONFIG_F2FS_SEQZONE
+			if (f2fs_crypt_mergeable_bio(*bio,
+					fio->page->mapping->host,
+					fio->use_seqzone ? fio->seqzone_index :
+					fio->page->index, fio) &&
+			    bio_add_page(*bio, page, PAGE_SIZE, 0) ==
+					PAGE_SIZE) {
+				ret = 0;
+				break;
+			}
+#else
 			if (f2fs_crypt_mergeable_bio(*bio,
 					fio->page->mapping->host,
 					fio->page->index, fio) &&
@@ -882,7 +1045,7 @@ static int add_ipu_page(struct f2fs_io_info *fio, struct bio **bio,
 				ret = 0;
 				break;
 			}
-
+#endif
 			/* page can't be merged into bio; submit the bio */
 			del_bio_entry(be);
 			f2fs_submit_write_bio(sbi, *bio, DATA);
@@ -905,10 +1068,15 @@ void f2fs_submit_merged_ipu_write(struct f2fs_sb_info *sbi,
 	enum temp_type temp;
 	bool found = false;
 	struct bio *target = bio ? *bio : NULL;
+	int types = NR_TEMP_TYPE;
+#ifdef CONFIG_F2FS_SEQZONE
+	if (f2fs_sb_has_seqzone(sbi))
+		types = F2FS_NR_CPUS * 2 + 1;
+#endif
 
 	f2fs_bug_on(sbi, !target && !page);
 
-	for (temp = HOT; temp < NR_TEMP_TYPE && !found; temp++) {
+	for (temp = HOT; temp < types && !found; temp++) {
 		struct f2fs_bio_info *io = sbi->write_io[DATA] + temp;
 		struct list_head *head = &io->bio_list;
 		struct bio_entry *be;
@@ -957,35 +1125,6 @@ void f2fs_submit_merged_ipu_write(struct f2fs_sb_info *sbi,
 	}
 }
 
-void f2fs_submit_all_merged_ipu_writes(struct f2fs_sb_info *sbi)
-{
-	struct bio_entry *be, *tmp;
-	struct f2fs_bio_info *io;
-	enum temp_type temp;
-
-	for (temp = HOT; temp < NR_TEMP_TYPE; temp++) {
-		LIST_HEAD(list);
-
-		io = sbi->write_io[DATA] + temp;
-
-		/* A lockless list_empty() check is safe here: any bios from
-		 * other kworkers that we miss will be submitted by those
-		 * kworkers accordingly.
-		 */
-		if (list_empty(&io->bio_list))
-			continue;
-
-		f2fs_down_write(&io->bio_list_lock);
-		list_splice_init(&io->bio_list, &list);
-		f2fs_up_write(&io->bio_list_lock);
-
-		list_for_each_entry_safe(be, tmp, &list, list) {
-			f2fs_submit_write_bio(sbi, be->bio, DATA);
-			del_bio_entry(be);
-		}
-	}
-}
-
 int f2fs_merge_page_bio(struct f2fs_io_info *fio)
 {
 	struct bio *bio = *fio->bio;
@@ -1006,9 +1145,19 @@ int f2fs_merge_page_bio(struct f2fs_io_info *fio)
 alloc_new:
 	if (!bio) {
 		bio = __bio_alloc(fio, BIO_MAX_VECS);
+#ifdef CONFIG_F2FS_SEQZONE
+		if (fio->use_seqzone) {
+			f2fs_seqzone_fio_check(fio);
+			f2fs_bug_on(fio->sbi, fio->seqzone_index == SEQZONE_ADDR);
+		}
+
+		f2fs_set_bio_crypt_ctx(bio, fio->page->mapping->host,
+				       fio->use_seqzone ? fio->seqzone_index : fio->page->index,
+				       fio, GFP_NOIO);
+#else
 		f2fs_set_bio_crypt_ctx(bio, fio->page->mapping->host,
 				       fio->page->index, fio, GFP_NOIO);
-
+#endif
 		add_bio_entry(fio->sbi, bio, page, fio->temp);
 	} else {
 		if (add_ipu_page(fio, &bio, page))
@@ -1018,7 +1167,7 @@ alloc_new:
 	if (fio->io_wbc)
 		wbc_account_cgroup_owner(fio->io_wbc, fio->page, PAGE_SIZE);
 
-	inc_page_count(fio->sbi, WB_DATA_TYPE(fio->page, false));
+	inc_page_count(fio->sbi, WB_DATA_TYPE(page, false));
 
 	*fio->last_block = fio->new_blkaddr;
 	*fio->bio = bio;
@@ -1050,14 +1199,21 @@ void f2fs_submit_page_write(struct f2fs_io_info *fio)
 {
 	struct f2fs_sb_info *sbi = fio->sbi;
 	enum page_type btype = PAGE_TYPE_OF_BIO(fio->type);
-	struct f2fs_bio_info *io = sbi->write_io[btype] + fio->temp;
+	struct f2fs_bio_info *io;
 	struct page *bio_page;
-	struct f2fs_lock_context lc;
+	int real_temp = fio->temp;
 	enum count_type type;
 
+#ifdef CONFIG_F2FS_SEQZONE
+	if (fio->use_seqzone) {
+		f2fs_seqzone_fio_check(fio);
+		real_temp = fio->real_temp;
+	}
+#endif
+	io = sbi->write_io[btype] + real_temp;
 	f2fs_bug_on(sbi, is_read_io(fio->op));
 
-	f2fs_down_write_trace(&io->io_rwsem, &lc);
+	f2fs_down_write(&io->io_rwsem);
 next:
 #ifdef CONFIG_BLK_DEV_ZONED
 	if (f2fs_sb_has_blkzoned(sbi) && btype < META && io->zone_pending_bio) {
@@ -1095,12 +1251,27 @@ next:
 	type = WB_DATA_TYPE(bio_page, fio->compressed_page);
 	inc_page_count(sbi, type);
 
+#ifdef CONFIG_F2FS_SEQZONE
+	if (io->bio) {
+		if (!io_is_mergeable(sbi, io->bio, io, fio, io->last_block_in_bio,
+			      fio->new_blkaddr))
+			__submit_merged_bio(io);
+		else if (!f2fs_crypt_mergeable_bio(io->bio, fio->page->mapping->host,
+				       bio_page->index, fio)) {
+			if ((fio->encrypted_page)
+			|| bio_first_page_all(io->bio)->mapping->host != fio->page->mapping->host
+			|| !fio->use_seqzone)
+				__submit_merged_bio(io);
+		}
+	}
+#else
 	if (io->bio &&
 	    (!io_is_mergeable(sbi, io->bio, io, fio, io->last_block_in_bio,
 			      fio->new_blkaddr) ||
 	     !f2fs_crypt_mergeable_bio(io->bio, fio->page->mapping->host,
 				       bio_page->index, fio)))
 		__submit_merged_bio(io);
+#endif
 alloc_new:
 	if (io->bio == NULL) {
 		if (F2FS_IO_ALIGNED(sbi) &&
@@ -1121,6 +1292,12 @@ alloc_new:
 		__submit_merged_bio(io);
 		goto alloc_new;
 	}
+
+#ifdef CONFIG_F2FS_SEQZONE
+	if (fio->use_seqzone)
+		fio->seqzone_index = bio_first_page_all(io->bio)->index
+					+ io->bio->bi_iter.bi_size / PAGE_SIZE - 1;
+#endif
 
 	if (fio->io_wbc)
 		wbc_account_cgroup_owner(fio->io_wbc, fio->page, PAGE_SIZE);
@@ -1147,8 +1324,48 @@ out:
 	if (is_sbi_flag_set(sbi, SBI_IS_SHUTDOWN) ||
 				!f2fs_is_checkpoint_ready(sbi))
 		__submit_merged_bio(io);
-	f2fs_up_write_trace(&io->io_rwsem, &lc);
+	f2fs_up_write(&io->io_rwsem);
 }
+
+#ifdef CONFIG_F2FS_FS_DEDUP
+static void bio_set_post_read_account(struct inode *inode, struct bio *bio)
+{
+	struct bio_post_read_ctx *ctx = get_post_read_ctx(bio);
+
+	ctx->enabled_steps |= STEP_READ_ACCOUNT;
+	ctx->inode = inode;
+}
+#endif
+
+#ifdef CONFIG_F2FS_SEQZONE
+static noinline u32 get_seqzone_index(struct inode *inode, pgoff_t index)
+{
+	struct dnode_of_data dn;
+	struct f2fs_node *rn;
+	__le32 *addr_array;
+	int base = 0;
+	int err;
+	u32 ret;
+	int addrs;
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	if (!f2fs_seqzone_file(inode))
+		return 0;
+	set_new_dnode(&dn, inode, NULL ,NULL, 0);
+	err = f2fs_get_dnode_of_data(&dn, index, LOOKUP_NODE);
+	if (err) {
+		f2fs_info(sbi, "get_seqzone_index get dnode failed!");
+		return 0;
+	}
+	rn = F2FS_NODE(dn.node_page);
+	addr_array = blkaddr_in_node(rn);
+	if (IS_INODE(dn.node_page) && f2fs_has_extra_attr(dn.inode))
+		base = get_extra_isize(dn.inode);
+	addrs = ADDRS_PER_PAGE(dn.node_page, dn.inode);
+	ret = le32_to_cpu(addr_array[base + dn.ofs_in_node + addrs]);
+	f2fs_put_dnode(&dn);
+	return ret;
+}
+#endif
 
 static struct bio *f2fs_grab_read_bio(struct inode *inode, block_t blkaddr,
 				      unsigned nr_pages, blk_opf_t op_flag,
@@ -1160,14 +1377,25 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode, block_t blkaddr,
 	unsigned int post_read_steps = 0;
 	sector_t sector;
 	struct block_device *bdev = f2fs_target_device(sbi, blkaddr, &sector);
-
+#ifdef CONFIG_F2FS_SEQZONE
+	bool use_seqzone = false;
+	u32 seqzone_index = 0;
+#endif
 	bio = bio_alloc_bioset(bdev, bio_max_segs(nr_pages),
 			       REQ_OP_READ | op_flag,
 			       for_write ? GFP_NOIO : GFP_KERNEL, &f2fs_bioset);
 	if (!bio)
 		return ERR_PTR(-ENOMEM);
 	bio->bi_iter.bi_sector = sector;
+#ifdef CONFIG_F2FS_SEQZONE
+	if (f2fs_seqzone_file(inode)) {
+		seqzone_index = get_seqzone_index(inode, first_idx);
+		use_seqzone = true;
+	}
+	f2fs_set_bio_crypt_ctx(bio, inode, (use_seqzone && seqzone_index) ? seqzone_index : first_idx, NULL, GFP_NOFS);
+#else
 	f2fs_set_bio_crypt_ctx(bio, inode, first_idx, NULL, GFP_NOFS);
+#endif
 	bio->bi_end_io = f2fs_read_end_io;
 
 	if (fscrypt_inode_uses_fs_layer_crypto(inode))
@@ -1183,7 +1411,12 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode, block_t blkaddr,
 	 * responsible for enabling STEP_DECOMPRESS if it's actually needed.
 	 */
 
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (post_read_steps || f2fs_compressed_file(inode) ||
+			f2fs_inode_support_dedup(sbi, inode)) {
+#else
 	if (post_read_steps || f2fs_compressed_file(inode)) {
+#endif
 		/* Due to the mempool, this never fails. */
 		ctx = mempool_alloc(bio_post_read_ctx_pool, GFP_NOFS);
 		ctx->bio = bio;
@@ -1224,7 +1457,7 @@ static int f2fs_submit_page_read(struct inode *inode, struct page *page,
 	return 0;
 }
 
-static void __set_data_blkaddr(struct dnode_of_data *dn, block_t blkaddr)
+void __set_data_blkaddr(struct dnode_of_data *dn, block_t blkaddr)
 {
 	__le32 *addr = get_dnode_addr(dn->inode, dn->node_page);
 
@@ -1529,12 +1762,9 @@ static int __allocate_data_block(struct dnode_of_data *dn, int seg_type)
 	set_summary(&sum, dn->nid, dn->ofs_in_node, ni.version);
 	old_blkaddr = dn->data_blkaddr;
 	err = f2fs_allocate_data_block(sbi, NULL, old_blkaddr,
-				&dn->data_blkaddr, &sum, seg_type, NULL);
-	if (err) {
-		if (old_blkaddr == NULL_ADDR)
-			dec_valid_block_count(sbi, dn->inode, count);
+				&dn->data_blkaddr, &sum, seg_type, NULL, dn->use_seqzone);
+	if (err)
 		return err;
-	}
 
 	if (GET_SEGNO(sbi, old_blkaddr) != NULL_SEGNO)
 		f2fs_invalidate_internal_cache(sbi, old_blkaddr, 1);
@@ -1543,37 +1773,32 @@ static int __allocate_data_block(struct dnode_of_data *dn, int seg_type)
 	return 0;
 }
 
-static void f2fs_map_lock(struct f2fs_sb_info *sbi,
-				struct f2fs_lock_context *lc,
-				int flag)
+static void f2fs_map_lock(struct f2fs_sb_info *sbi, int flag)
 {
 	if (flag == F2FS_GET_BLOCK_PRE_AIO)
-		f2fs_down_read_trace(&sbi->node_change, lc);
+		f2fs_down_read(&sbi->node_change);
 	else
-		f2fs_lock_op(sbi, lc);
+		f2fs_lock_op(sbi);
 }
 
-static void f2fs_map_unlock(struct f2fs_sb_info *sbi,
-				struct f2fs_lock_context *lc,
-				int flag)
+static void f2fs_map_unlock(struct f2fs_sb_info *sbi, int flag)
 {
 	if (flag == F2FS_GET_BLOCK_PRE_AIO)
-		f2fs_up_read_trace(&sbi->node_change, lc);
+		f2fs_up_read(&sbi->node_change);
 	else
-		f2fs_unlock_op(sbi, lc);
+		f2fs_unlock_op(sbi);
 }
 
 int f2fs_get_block_locked(struct dnode_of_data *dn, pgoff_t index)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(dn->inode);
-	struct f2fs_lock_context lc;
 	int err = 0;
 
-	f2fs_map_lock(sbi, &lc, F2FS_GET_BLOCK_PRE_AIO);
+	f2fs_map_lock(sbi, F2FS_GET_BLOCK_PRE_AIO);
 	if (!f2fs_lookup_read_extent_cache_block(dn->inode, index,
 						&dn->data_blkaddr))
 		err = f2fs_reserve_block(dn, index);
-	f2fs_map_unlock(sbi, &lc, F2FS_GET_BLOCK_PRE_AIO);
+	f2fs_map_unlock(sbi, F2FS_GET_BLOCK_PRE_AIO);
 
 	return err;
 }
@@ -1608,6 +1833,11 @@ static bool f2fs_map_blocks_cached(struct inode *inode,
 	pgoff_t pgoff = (pgoff_t)map->m_lblk;
 	struct extent_info ei = {};
 
+#ifdef CONFIG_F2FS_SEQZONE
+	if (f2fs_seqzone_file(inode) && flag == F2FS_GET_BLOCK_DIO)
+		return false;
+#endif
+
 	if (!f2fs_lookup_read_extent_cache(inode, pgoff, &ei))
 		return false;
 
@@ -1622,14 +1852,13 @@ static bool f2fs_map_blocks_cached(struct inode *inode,
 		f2fs_wait_on_block_writeback_range(inode,
 					map->m_pblk, map->m_len);
 
-	map->m_multidev_dio = f2fs_allow_multi_device_dio(sbi, flag);
-	if (map->m_multidev_dio) {
+	if (f2fs_allow_multi_device_dio(sbi, flag)) {
 		int bidx = f2fs_target_device_index(sbi, map->m_pblk);
 		struct f2fs_dev_info *dev = &sbi->devs[bidx];
 
 		map->m_bdev = dev->bdev;
-		map->m_len = min(map->m_len, dev->end_blk + 1 - map->m_pblk);
 		map->m_pblk -= dev->start_blk;
+		map->m_len = min(map->m_len, dev->end_blk + 1 - map->m_pblk);
 	} else {
 		map->m_bdev = inode->i_sb->s_bdev;
 	}
@@ -1646,7 +1875,6 @@ int f2fs_map_blocks(struct inode *inode, struct f2fs_map_blocks *map, int flag)
 	unsigned int maxblocks = map->m_len;
 	struct dnode_of_data dn;
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
-	struct f2fs_lock_context lc;
 	int mode = map->m_may_create ? ALLOC_NODE : LOOKUP_NODE;
 	pgoff_t pgofs, end_offset, end;
 	int err = 0, ofs = 1;
@@ -1656,49 +1884,58 @@ int f2fs_map_blocks(struct inode *inode, struct f2fs_map_blocks *map, int flag)
 	unsigned int start_pgofs;
 	int bidx = 0;
 	bool is_hole;
+#ifdef CONFIG_F2FS_SEQZONE
+	bool dio_ipu = false;
+#endif
+#ifdef CONFIG_F2FS_FS_DEDUP
+	struct inode *inner = NULL, *outer = NULL;
+#endif
 
 	if (!maxblocks)
 		return 0;
+#ifdef CONFIG_F2FS_SEQZONE
+	else if (maxblocks > 2 * DEF_MIN_FSYNC_BLOCKS)
+		dio_ipu = true;
+#endif
 
-	if (!map->m_may_create && f2fs_map_blocks_cached(inode, map, flag)) {
-		struct extent_info ei;
-
-		/*
-		 * 1. If map->m_multidev_dio is true, map->m_pblk cannot be
-		 * waitted by f2fs_wait_on_block_writeback_range() and are not
-		 * mergeable.
-		 * 2. If pgofs hits the read extent cache, it means the mapping
-		 * is already cached in the extent cache, but it is not
-		 * mergeable, and there is no need to query the mapping again
-		 * via f2fs_get_dnode_of_data().
-		 */
-		pgofs =	(pgoff_t)map->m_lblk + map->m_len;
-		if (map->m_len == maxblocks ||
-			map->m_multidev_dio ||
-			f2fs_lookup_read_extent_cache(inode, pgofs, &ei))
-			goto out;
-		ofs = map->m_len;
-		goto map_more;
-	}
+	if (!map->m_may_create && f2fs_map_blocks_cached(inode, map, flag))
+		goto out;
 
 	map->m_bdev = inode->i_sb->s_bdev;
 	map->m_multidev_dio =
 		f2fs_allow_multi_device_dio(F2FS_I_SB(inode), flag);
 
+#ifdef CONFIG_F2FS_FS_DEDUP
+	/*
+	 * For generic read, flag is F2FS_GET_BLOCK_DEFAULT,
+	 * caller have decided to use inner or outer inode.
+	 * Here, we just accept. Otherwise, it may cause inode
+	 * inconsistency.
+	 */
+	if (flag != F2FS_GET_BLOCK_DEFAULT &&
+			f2fs_is_outer_inode(inode)) {
+		/* if create != 0 && not snapshot prepared , the inode should not be deduped inode */
+		if (map->m_may_create && !is_inode_flag_set(inode, FI_SNAPSHOT_PREPARED)) {
+			f2fs_err(sbi, "inode[%lu] dedup addr error", inode->i_ino);
+			f2fs_bug_on(sbi, 1);
+		}
+		inner = get_inner_inode(inode);
+		if (inner) {
+			outer = inode;
+			inode = inner;
+		}
+	}
+#endif
 	map->m_len = 0;
 	map->m_flags = 0;
 
 	/* it only supports block size == page size */
 	pgofs =	(pgoff_t)map->m_lblk;
-map_more:
-	end = (pgoff_t)map->m_lblk + maxblocks;
+	end = pgofs + maxblocks;
 
 next_dnode:
-	if (map->m_may_create) {
-		if (f2fs_lfs_mode(sbi))
-			f2fs_balance_fs(sbi, true);
-		f2fs_map_lock(sbi, &lc, flag);
-	}
+	if (map->m_may_create)
+		f2fs_map_lock(sbi, flag);
 
 	/* When reading holes, we need its node page */
 	set_new_dnode(&dn, inode, NULL, NULL, 0);
@@ -1727,8 +1964,14 @@ next_block:
 	}
 
 	/* use out-place-update for direct IO under LFS mode */
+#ifdef CONFIG_F2FS_SEQZONE
+	if (map->m_may_create &&
+	    (is_hole || (f2fs_lfs_mode(sbi) && flag == F2FS_GET_BLOCK_DIO) ||
+		(f2fs_seqzone_file(inode) && flag == F2FS_GET_BLOCK_DIO))) {
+#else
 	if (map->m_may_create &&
 	    (is_hole || (f2fs_lfs_mode(sbi) && flag == F2FS_GET_BLOCK_DIO))) {
+#endif
 		if (unlikely(f2fs_cp_error(sbi))) {
 			err = -EIO;
 			goto sync_out;
@@ -1743,7 +1986,25 @@ next_block:
 			break;
 		case F2FS_GET_BLOCK_PRE_DIO:
 		case F2FS_GET_BLOCK_DIO:
+#ifdef CONFIG_F2FS_SEQZONE
+			if (f2fs_seqzone_file(inode)) {
+				dn.seqzone_index = map->m_seqblk + map->m_len;
+
+				if (!is_hole && dio_ipu) {
+					f2fs_wait_on_page_writeback(dn.node_page, NODE, true, true);
+					err = __set_seqzone_index(&dn);
+					if (set_page_dirty(dn.node_page))
+						dn.node_changed = true;
+				} else {
+					dn.use_seqzone = true;
+					err = __allocate_data_block(&dn, map->m_seg_type);
+				}
+			} else {
+				err = __allocate_data_block(&dn, map->m_seg_type);
+			}
+#else
 			err = __allocate_data_block(&dn, map->m_seg_type);
+#endif
 			if (err)
 				goto sync_out;
 			if (flag == F2FS_GET_BLOCK_PRE_DIO)
@@ -1812,6 +2073,13 @@ next_block:
 			flag == F2FS_GET_BLOCK_PRE_DIO) {
 		if (map->m_multidev_dio && map->m_bdev != FDEV(bidx).bdev)
 			goto sync_out;
+#ifdef CONFIG_F2FS_SEQZONE
+		if (flag == F2FS_GET_BLOCK_DIO && !map->m_may_create &&
+			f2fs_seqzone_file(inode)
+			&& seqzone_index(inode, dn.node_page, dn.ofs_in_node) != map->m_seqblk + ofs)
+			goto sync_out;
+
+#endif
 		ofs++;
 		map->m_len++;
 	} else {
@@ -1857,7 +2125,7 @@ skip:
 	f2fs_put_dnode(&dn);
 
 	if (map->m_may_create) {
-		f2fs_map_unlock(sbi, &lc, flag);
+		f2fs_map_unlock(sbi, flag);
 		f2fs_balance_fs(sbi, dn.node_changed);
 	}
 	goto next_dnode;
@@ -1904,10 +2172,17 @@ sync_out:
 	f2fs_put_dnode(&dn);
 unlock_out:
 	if (map->m_may_create) {
-		f2fs_map_unlock(sbi, &lc, flag);
+		f2fs_map_unlock(sbi, flag);
 		f2fs_balance_fs(sbi, dn.node_changed);
 	}
 out:
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (inner) {
+		trace_f2fs_dedup_map_blocks(outer, inner);
+		inode = outer;
+		put_inner_inode(inner);
+	}
+#endif
 	trace_f2fs_map_blocks(inode, map, flag, err);
 	return err;
 }
@@ -2047,7 +2322,7 @@ int f2fs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
 
 	inode_lock(inode);
 
-	maxbytes = F2FS_BLK_TO_BYTES(max_file_blocks(inode));
+	maxbytes = max_file_blocks(inode) << F2FS_BLKSIZE_BITS;
 	if (start > maxbytes) {
 		ret = -EFBIG;
 		goto out;
@@ -2171,7 +2446,7 @@ out:
 static inline loff_t f2fs_readpage_limit(struct inode *inode)
 {
 	if (IS_ENABLED(CONFIG_FS_VERITY) && IS_VERITY(inode))
-		return F2FS_BLK_TO_BYTES(max_file_blocks(inode));
+		return inode->i_sb->s_maxbytes;
 
 	return i_size_read(inode);
 }
@@ -2190,7 +2465,10 @@ static int f2fs_read_single_page(struct inode *inode, struct page *page,
 	sector_t last_block_in_file;
 	sector_t block_nr;
 	int ret = 0;
-
+#ifdef CONFIG_F2FS_SEQZONE
+	bool use_seqzone = false;
+	u32 seqzone_index = 0;
+#endif
 	block_in_file = (sector_t)page_index(page);
 	last_block = block_in_file + nr_pages;
 	last_block_in_file = bytes_to_blks(inode,
@@ -2222,6 +2500,7 @@ static int f2fs_read_single_page(struct inode *inode, struct page *page,
 got_it:
 	if ((map->m_flags & F2FS_MAP_MAPPED)) {
 		block_nr = map->m_pblk + block_in_file - map->m_lblk;
+		SetPageMappedToDisk(page);
 
 		if (!PageUptodate(page) && (!PageSwapCache(page) &&
 					!cleancache_get_page(page))) {
@@ -2254,9 +2533,20 @@ zero_out:
 	 * This page will go to BIO.  Do we need to send this
 	 * BIO off first?
 	 */
+#ifdef CONFIG_F2FS_SEQZONE
+	if (f2fs_seqzone_file(inode)) {
+		seqzone_index = get_seqzone_index(inode, page->index);
+		use_seqzone = true;
+	}
+	if (bio && (!page_is_mergeable(F2FS_I_SB(inode), bio,
+				       *last_block_in_bio, block_nr) ||
+		    !f2fs_crypt_mergeable_bio(bio, inode, (use_seqzone && seqzone_index) ?
+					      seqzone_index : page->index, NULL))) {
+#else
 	if (bio && (!page_is_mergeable(F2FS_I_SB(inode), bio,
 				       *last_block_in_bio, block_nr) ||
 		    !f2fs_crypt_mergeable_bio(bio, inode, page->index, NULL))) {
+#endif
 submit_and_realloc:
 		f2fs_submit_read_bio(F2FS_I_SB(inode), bio, DATA);
 		bio = NULL;
@@ -2270,6 +2560,18 @@ submit_and_realloc:
 			bio = NULL;
 			goto out;
 		}
+#ifdef CONFIG_F2FS_FS_DEDUP
+		/*
+		 * If read and dedup process concurrently,
+		 * apps may read unexpected data, such as truncated data.
+		 * Let dedup wait all bio of the file complete before
+		 * doing truncate.
+		 */
+		if (f2fs_inode_support_dedup(F2FS_I_SB(inode), inode)) {
+			bio_set_post_read_account(inode, bio);
+			inode_inc_read_io(inode);
+		}
+#endif
 	}
 
 	/*
@@ -2314,12 +2616,6 @@ int f2fs_read_multi_pages(struct compress_ctx *cc, struct bio **bio_ret,
 	bool from_dnode = true;
 	int i;
 	int ret = 0;
-
-	if (unlikely(f2fs_cp_error(sbi))) {
-		ret = -EIO;
-		from_dnode = false;
-		goto out_put_dnode;
-	}
 
 	f2fs_bug_on(sbi, f2fs_cluster_is_empty(cc));
 
@@ -2394,6 +2690,17 @@ skip_reading_dnode:
 		goto out_put_dnode;
 	}
 
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+	if (f2fs_compress_layout(inode) == COMPRESS_FIXED_OUTPUT) {
+		__le32 *addr = decompress_index_addr(inode, dn.node_page);
+
+		for (i = 0; i < cc->cluster_size; i++) {
+			decompress_index_t val = le32_to_cpu(addr[dn.ofs_in_node + i]);
+			deserialize_decompress_index(val, &cc->di[i]);
+		}
+	}
+#endif
+
 	dic = f2fs_alloc_dic(cc);
 	if (IS_ERR(dic)) {
 		ret = PTR_ERR(dic);
@@ -2404,6 +2711,14 @@ skip_reading_dnode:
 		struct page *page = dic->cpages[i];
 		block_t blkaddr;
 		struct bio_post_read_ctx *ctx;
+
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+		if (!page) {
+			f2fs_bug_on(sbi, f2fs_compress_layout(inode) !=
+							COMPRESS_FIXED_OUTPUT);
+			continue;
+		}
+#endif
 
 		blkaddr = from_dnode ? data_blkaddr(dn.inode, dn.node_page,
 					dn.ofs_in_node + i + 1) :
@@ -2443,6 +2758,10 @@ submit_and_realloc:
 
 		ctx = get_post_read_ctx(bio);
 		ctx->enabled_steps |= STEP_DECOMPRESS;
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+		if (f2fs_compress_layout(inode) == COMPRESS_FIXED_OUTPUT)
+			ctx->enabled_steps |= STEP_DECOMPRESS_FIXED_OUTPUT;
+#endif
 		refcount_inc(&dic->refcnt);
 
 		inc_page_count(sbi, F2FS_RD_DATA);
@@ -2497,6 +2816,9 @@ static int f2fs_mpage_readpages(struct inode *inode,
 	unsigned nr_pages = rac ? readahead_count(rac) : 1;
 	unsigned max_nr_pages = nr_pages;
 	int ret = 0;
+#ifdef CONFIG_F2FS_FS_DEDUP
+	struct inode *inner = NULL, *outer = NULL, *prev = NULL;
+#endif
 
 	map.m_pblk = 0;
 	map.m_lblk = 0;
@@ -2552,9 +2874,39 @@ static int f2fs_mpage_readpages(struct inode *inode,
 		}
 read_single_page:
 #endif
+#ifdef CONFIG_F2FS_FS_DEDUP
+		inode_inc_read_io(inode);
+		inner = get_inner_inode(inode);
+		if (inner) {
+			trace_f2fs_dedup_map_readpage(inode, inner);
+			outer = inode;
+			inode = inner;
+		}
+
+		/*
+		 * If the inode do revoke or dedup during read,
+		 * we should clear previous map to avoid get wrong
+		 * physic block.
+		 */
+		if (!prev)
+			prev = inode;
+		if (unlikely(inode != prev)) {
+			memset(&map, 0, sizeof(map));
+			map.m_seg_type = NO_CHECK_TYPE;
+			prev = inode;
+		}
+
+#endif
 
 		ret = f2fs_read_single_page(inode, page, max_nr_pages, &map,
 					&bio, &last_block_in_bio, rac);
+#ifdef CONFIG_F2FS_FS_DEDUP
+		if (inner) {
+			inode = outer;
+			put_inner_inode(inner);
+		}
+		inode_dec_read_io(inode);
+#endif
 		if (ret) {
 #ifdef CONFIG_F2FS_FS_COMPRESSION
 set_error_page:
@@ -2583,6 +2935,7 @@ next_page:
 	}
 	if (bio)
 		f2fs_submit_read_bio(F2FS_I_SB(inode), bio, DATA);
+	f2fs_update_atime(inode, true);
 	return ret;
 }
 
@@ -2730,13 +3083,16 @@ bool f2fs_should_update_outplace(struct inode *inode, struct f2fs_io_info *fio)
 		return true;
 	if (f2fs_used_in_atomic_write(inode))
 		return true;
-	/*
-	 * rewrite low ratio compress data w/ OPU mode to avoid fragmentation.
-	 * If IO comes from compressed write path and fallback to raw write,
-	 * force out-place to prevent metadata-data inconsistency.
-	 */
-	if (fio && f2fs_compressed_file(inode))
+	/* rewrite low ratio compress data w/ OPU to avoid fragmentation */
+	if (f2fs_compressed_file(inode) &&
+		F2FS_OPTION(sbi).compress_mode == COMPR_MODE_USER &&
+		is_inode_flag_set(inode, FI_ENABLE_COMPRESS))
 		return true;
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (f2fs_is_deduped_inode(inode) &&
+		is_inode_flag_set(inode, FI_REVOKE_DEDUP))
+		return true;
+#endif
 
 	/* swap file is migrating in aligned write mode */
 	if (is_inode_flag_set(inode, FI_ALIGNED_WRITE))
@@ -2773,7 +3129,6 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
 	struct inode *inode = page->mapping->host;
 	struct dnode_of_data dn;
 	struct node_info ni;
-	struct f2fs_lock_context lc;
 	bool ipu_force = false;
 	bool atomic_commit;
 	int err = 0;
@@ -2786,9 +3141,15 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
 	else
 		set_new_dnode(&dn, inode, NULL, NULL, 0);
 
+#ifdef CONFIG_F2FS_SEQZONE
+	if (need_inplace_update(fio) && !f2fs_seqzone_file(inode) &&
+	    f2fs_lookup_read_extent_cache_block(inode, page->index,
+						&fio->old_blkaddr)) {
+#else
 	if (need_inplace_update(fio) &&
 	    f2fs_lookup_read_extent_cache_block(inode, page->index,
 						&fio->old_blkaddr)) {
+#endif
 		if (!f2fs_is_valid_blkaddr(fio->sbi, fio->old_blkaddr,
 						DATA_GENERIC_ENHANCE)) {
 			f2fs_handle_error(fio->sbi,
@@ -2802,7 +3163,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
 	}
 
 	/* Deadlock due to between page->lock and f2fs_lock_op */
-	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi, &lc))
+	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi))
 		return -EAGAIN;
 
 	err = f2fs_get_dnode_of_data(&dn, page->index, LOOKUP_NODE);
@@ -2841,10 +3202,17 @@ got_it:
 		if (err)
 			goto out_writepage;
 
+#ifdef CONFIG_F2FS_SEQZONE
+		if (fio->use_seqzone) {
+			f2fs_seqzone_fio_check(fio);
+			f2fs_bug_on(fio->sbi, fio->seqzone_index != SEQZONE_ADDR);
+			fio->seqzone_index = dn.seqzone_index;
+		}
+#endif
 		set_page_writeback(page);
 		f2fs_put_dnode(&dn);
 		if (fio->need_lock == LOCK_REQ)
-			f2fs_unlock_op(fio->sbi, &lc);
+			f2fs_unlock_op(fio->sbi);
 		err = f2fs_inplace_write_data(fio);
 		if (err) {
 			if (fscrypt_inode_uses_fs_layer_crypto(inode))
@@ -2859,7 +3227,7 @@ got_it:
 	}
 
 	if (fio->need_lock == LOCK_RETRY) {
-		if (!f2fs_trylock_op(fio->sbi, &lc)) {
+		if (!f2fs_trylock_op(fio->sbi)) {
 			err = -EAGAIN;
 			goto out_writepage;
 		}
@@ -2891,7 +3259,7 @@ out_writepage:
 	f2fs_put_dnode(&dn);
 out:
 	if (fio->need_lock == LOCK_REQ)
-		f2fs_unlock_op(fio->sbi, &lc);
+		f2fs_unlock_op(fio->sbi);
 	return err;
 }
 
@@ -2930,6 +3298,11 @@ int f2fs_write_single_data_page(struct page *page, int *submitted,
 		.io_wbc = wbc,
 		.bio = bio,
 		.last_block = last_block,
+#ifdef CONFIG_F2FS_SEQZONE
+		.use_seqzone = f2fs_seqzone_file(inode),
+		.seqzone_index = f2fs_seqzone_file(inode) ?
+						SEQZONE_ADDR : NEW_ADDR,
+#endif
 	};
 
 	trace_f2fs_writepage(page, DATA);
@@ -2967,21 +3340,19 @@ int f2fs_write_single_data_page(struct page *page, int *submitted,
 write:
 	/* Dentry/quota blocks are controlled by checkpoint */
 	if (S_ISDIR(inode->i_mode) || quota_inode) {
-		struct f2fs_lock_context lc;
-
 		/*
 		 * We need to wait for node_write to avoid block allocation during
 		 * checkpoint. This can only happen to quota writes which can cause
 		 * the below discard race condition.
 		 */
 		if (quota_inode)
-			f2fs_down_read_trace(&sbi->node_write, &lc);
+			f2fs_down_read(&sbi->node_write);
 
 		fio.need_lock = LOCK_DONE;
 		err = f2fs_do_write_data_page(&fio);
 
 		if (quota_inode)
-			f2fs_up_read_trace(&sbi->node_write, &lc);
+			f2fs_up_read(&sbi->node_write);
 
 		goto done;
 	}
@@ -3099,7 +3470,8 @@ static int f2fs_write_cache_pages(struct address_space *mapping,
 {
 	int ret = 0;
 	int done = 0, retry = 0;
-	struct page *pages[F2FS_ONSTACK_PAGES];
+	struct page *pages_local[F2FS_ONSTACK_PAGES];
+	struct page **pages = pages_local;
 	struct f2fs_sb_info *sbi = F2FS_M_SB(mapping);
 	struct bio *bio = NULL;
 	sector_t last_block;
@@ -3121,6 +3493,7 @@ static int f2fs_write_cache_pages(struct address_space *mapping,
 	};
 #endif
 	int nr_pages;
+	unsigned int max_pages = F2FS_ONSTACK_PAGES;
 	pgoff_t index;
 	pgoff_t end;		/* Inclusive */
 	pgoff_t done_index;
@@ -3129,6 +3502,15 @@ static int f2fs_write_cache_pages(struct address_space *mapping,
 	int nwritten = 0;
 	int submitted = 0;
 	int i;
+
+#ifdef CONFIG_F2FS_FS_COMPRESSION
+	if (f2fs_compressed_file(inode) &&
+		1 << cc.log_cluster_size > F2FS_ONSTACK_PAGES) {
+		pages = f2fs_kzalloc(sbi, sizeof(struct page *) <<
+				cc.log_cluster_size, __GFP_NOFAIL | GFP_NOFS);
+		max_pages = 1 << cc.log_cluster_size;
+	}
+#endif
 
 	if (get_dirty_pages(mapping->host) <=
 				SM_I(F2FS_M_SB(mapping))->min_hot_blocks)
@@ -3155,8 +3537,11 @@ retry:
 		tag_pages_for_writeback(mapping, index, end);
 	done_index = index;
 	while (!done && !retry && (index <= end)) {
+		/* fix coverity error: Dereferencing a pointer that might be NULL pages */
+		if (!pages)
+			break;
 		nr_pages = find_get_pages_range_tag(mapping, &index, end,
-				tag, F2FS_ONSTACK_PAGES, pages);
+				tag, max_pages, pages);
 		if (nr_pages == 0)
 			break;
 
@@ -3329,6 +3714,10 @@ next:
 	if (bio)
 		f2fs_submit_merged_ipu_write(sbi, &bio, NULL);
 
+#ifdef CONFIG_F2FS_FS_COMPRESSION
+	if (pages != pages_local)
+		kfree(pages);
+#endif
 	return ret;
 }
 
@@ -3351,19 +3740,6 @@ static inline bool __should_serialize_io(struct inode *inode,
 	if (get_dirty_pages(inode) >= SM_I(F2FS_I_SB(inode))->min_seq_blocks)
 		return true;
 	return false;
-}
-
-static inline void account_writeback(struct inode *inode, bool inc)
-{
-	if (!f2fs_sb_has_compression(F2FS_I_SB(inode)))
-		return;
-
-	f2fs_down_read(&F2FS_I(inode)->i_sem);
-	if (inc)
-		atomic_inc(&F2FS_I(inode)->writeback);
-	else
-		atomic_dec(&F2FS_I(inode)->writeback);
-	f2fs_up_read(&F2FS_I(inode)->i_sem);
 }
 
 static inline void update_skipped_write(struct f2fs_sb_info *sbi,
@@ -3425,13 +3801,9 @@ static int __f2fs_write_data_pages(struct address_space *mapping,
 		locked = true;
 	}
 
-	account_writeback(inode, true);
-
 	blk_start_plug(&plug);
 	ret = f2fs_write_cache_pages(mapping, wbc, io_type);
 	blk_finish_plug(&plug);
-
-	account_writeback(inode, false);
 
 	if (locked)
 		mutex_unlock(&sbi->writepages);
@@ -3465,10 +3837,22 @@ static int f2fs_write_data_pages(struct address_space *mapping,
 			    struct writeback_control *wbc)
 {
 	struct inode *inode = mapping->host;
+	struct inode *inner = NULL;
+	int ret = 0;
 
-	return __f2fs_write_data_pages(mapping, wbc,
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if(is_inode_flag_set(inode, FI_SNAPSHOT_PREPARED))
+		inner = get_inner_inode(inode);
+#endif
+	ret = __f2fs_write_data_pages(inner ? inner->i_mapping : mapping, wbc,
 			F2FS_I(inode)->cp_task == current ?
 			FS_CP_DATA_IO : FS_DATA_IO);
+
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (inner)
+		put_inner_inode(inner);
+#endif
+	return ret;
 }
 
 void f2fs_write_failed(struct inode *inode, loff_t to)
@@ -3498,7 +3882,6 @@ static int prepare_write_begin(struct f2fs_sb_info *sbi,
 	struct inode *inode = page->mapping->host;
 	pgoff_t index = page->index;
 	struct dnode_of_data dn;
-	struct f2fs_lock_context lc;
 	struct page *ipage;
 	bool locked = false;
 	int flag = F2FS_GET_BLOCK_PRE_AIO;
@@ -3515,10 +3898,10 @@ static int prepare_write_begin(struct f2fs_sb_info *sbi,
 	if (f2fs_has_inline_data(inode)) {
 		if (pos + len > MAX_INLINE_DATA(inode))
 			flag = F2FS_GET_BLOCK_DEFAULT;
-		f2fs_map_lock(sbi, &lc, flag);
+		f2fs_map_lock(sbi, flag);
 		locked = true;
 	} else if ((pos & PAGE_MASK) >= i_size_read(inode)) {
-		f2fs_map_lock(sbi, &lc, flag);
+		f2fs_map_lock(sbi, flag);
 		locked = true;
 	}
 
@@ -3557,7 +3940,7 @@ restart:
 		if (!err && dn.data_blkaddr != NULL_ADDR)
 			goto out;
 		f2fs_put_dnode(&dn);
-		f2fs_map_lock(sbi, &lc, F2FS_GET_BLOCK_PRE_AIO);
+		f2fs_map_lock(sbi, F2FS_GET_BLOCK_PRE_AIO);
 		WARN_ON(flag != F2FS_GET_BLOCK_PRE_AIO);
 		locked = true;
 		goto restart;
@@ -3571,7 +3954,7 @@ out:
 	f2fs_put_dnode(&dn);
 unlock_out:
 	if (locked)
-		f2fs_map_unlock(sbi, &lc, flag);
+		f2fs_map_unlock(sbi, flag);
 	return err;
 }
 
@@ -3607,11 +3990,10 @@ static int __reserve_data_block(struct inode *inode, pgoff_t index,
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	struct dnode_of_data dn;
-	struct f2fs_lock_context lc;
 	struct page *ipage;
 	int err = 0;
 
-	f2fs_map_lock(sbi, &lc, F2FS_GET_BLOCK_PRE_AIO);
+	f2fs_map_lock(sbi, F2FS_GET_BLOCK_PRE_AIO);
 
 	ipage = f2fs_get_node_page(sbi, inode->i_ino);
 	if (IS_ERR(ipage)) {
@@ -3629,7 +4011,7 @@ static int __reserve_data_block(struct inode *inode, pgoff_t index,
 	f2fs_put_dnode(&dn);
 
 unlock_out:
-	f2fs_map_unlock(sbi, &lc, F2FS_GET_BLOCK_PRE_AIO);
+	f2fs_map_unlock(sbi, F2FS_GET_BLOCK_PRE_AIO);
 	return err;
 }
 
@@ -3642,7 +4024,6 @@ static int prepare_atomic_write_begin(struct f2fs_sb_info *sbi,
 	pgoff_t index = page->index;
 	int err = 0;
 	block_t ori_blk_addr = NULL_ADDR;
-	bool cow_has_reserved_block = false;
 
 	/* If pos is beyond the end of file, reserve a new block in COW inode */
 	if ((pos & PAGE_MASK) >= i_size_read(inode))
@@ -3652,11 +4033,9 @@ static int prepare_atomic_write_begin(struct f2fs_sb_info *sbi,
 	err = __find_data_block(cow_inode, index, blk_addr);
 	if (err) {
 		return err;
-	} else if (__is_valid_data_blkaddr(*blk_addr)) {
+	} else if (*blk_addr != NULL_ADDR) {
 		*use_cow = true;
 		return 0;
-	} else if (*blk_addr == NEW_ADDR) {
-		cow_has_reserved_block = true;
 	}
 
 	if (is_inode_flag_set(inode, FI_ATOMIC_REPLACE))
@@ -3669,13 +4048,10 @@ static int prepare_atomic_write_begin(struct f2fs_sb_info *sbi,
 
 reserve_block:
 	/* Finally, we should reserve a new block in COW inode for the update */
-	if (!cow_has_reserved_block) {
-		err = __reserve_data_block(cow_inode, index, blk_addr,
-					   node_changed);
-		if (err)
-			return err;
-		inc_atomic_write_cnt(inode);
-	}
+	err = __reserve_data_block(cow_inode, index, blk_addr, node_changed);
+	if (err)
+		return err;
+	inc_atomic_write_cnt(inode);
 
 	if (ori_blk_addr != NULL_ADDR)
 		*blk_addr = ori_blk_addr;
@@ -3991,14 +4367,9 @@ static int f2fs_migrate_blocks(struct inode *inode, block_t start_blk,
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	unsigned int blkofs;
 	unsigned int blk_per_sec = BLKS_PER_SEC(sbi);
-	unsigned int end_blk = start_blk + blkcnt - 1;
 	unsigned int secidx = start_blk / blk_per_sec;
-	unsigned int end_sec;
+	unsigned int end_sec = secidx + blkcnt / blk_per_sec;
 	int ret = 0;
-
-	if (!blkcnt)
-		return 0;
-	end_sec = end_blk / blk_per_sec;
 
 	f2fs_down_write(&F2FS_I(inode)->i_gc_rwsem[WRITE]);
 	filemap_invalidate_lock(inode->i_mapping);
@@ -4006,21 +4377,16 @@ static int f2fs_migrate_blocks(struct inode *inode, block_t start_blk,
 	set_inode_flag(inode, FI_ALIGNED_WRITE);
 	set_inode_flag(inode, FI_OPU_WRITE);
 
-	for (; secidx <= end_sec; secidx++) {
-		unsigned int blkofs_end = secidx == end_sec ?
-				end_blk % blk_per_sec : blk_per_sec - 1;
-
+	for (; secidx < end_sec; secidx++) {
 		f2fs_down_write(&sbi->pin_sem);
 
-		ret = f2fs_allocate_pinning_section(sbi);
-		if (ret) {
-			f2fs_up_write(&sbi->pin_sem);
-			break;
-		}
+		f2fs_lock_op(sbi);
+		f2fs_allocate_new_section(sbi, CURSEG_COLD_DATA_PINNED, false);
+		f2fs_unlock_op(sbi);
 
 		set_inode_flag(inode, FI_SKIP_WRITES);
 
-		for (blkofs = 0; blkofs <= blkofs_end; blkofs++) {
+		for (blkofs = 0; blkofs < blk_per_sec; blkofs++) {
 			struct page *page;
 			unsigned int blkidx = secidx * blk_per_sec + blkofs;
 
@@ -4083,7 +4449,6 @@ static int check_swap_activate(struct swap_info_struct *sis,
 
 	while (cur_lblock < last_lblock && cur_lblock < sis->max) {
 		struct f2fs_map_blocks map;
-		bool last_extent = false;
 retry:
 		cond_resched();
 
@@ -4109,34 +4474,28 @@ retry:
 		pblock = map.m_pblk;
 		nr_pblocks = map.m_len;
 
-		if (!last_extent &&
-			((pblock - SM_I(sbi)->main_blkaddr) & sec_blks_mask ||
-			nr_pblocks & sec_blks_mask ||
-			f2fs_is_sequential_zone_area(sbi, pblock))) {
+		if ((pblock - SM_I(sbi)->main_blkaddr) & sec_blks_mask ||
+				nr_pblocks & sec_blks_mask) {
 			not_aligned++;
 
 			nr_pblocks = roundup(nr_pblocks, blks_per_sec);
 			if (cur_lblock + nr_pblocks > sis->max)
 				nr_pblocks -= blks_per_sec;
 
-			/* this extent is last one */
 			if (!nr_pblocks) {
-				nr_pblocks = last_lblock - cur_lblock;
-				last_extent = true;
+				/* this extent is last one */
+				nr_pblocks = map.m_len;
+				f2fs_warn(sbi, "Swapfile: last extent is not aligned to section");
+				goto next;
 			}
 
 			ret = f2fs_migrate_blocks(inode, cur_lblock,
 							nr_pblocks);
-			if (ret) {
-				if (ret == -ENOENT)
-					ret = -EINVAL;
+			if (ret)
 				goto out;
-			}
-
-			/* lookup block mapping info after block migration */
 			goto retry;
 		}
-
+next:
 		if (cur_lblock + nr_pblocks >= sis->max)
 			nr_pblocks = sis->max - cur_lblock;
 
@@ -4174,19 +4533,26 @@ static int f2fs_swap_activate(struct swap_info_struct *sis, struct file *file,
 				sector_t *span)
 {
 	struct inode *inode = file_inode(file);
-	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	int ret;
 
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;
 
-	if (f2fs_readonly(sbi->sb))
+	if (f2fs_readonly(F2FS_I_SB(inode)->sb))
 		return -EROFS;
 
-	if (f2fs_lfs_mode(sbi) && !f2fs_sb_has_blkzoned(sbi)) {
-		f2fs_err(sbi, "Swapfile not supported in LFS mode");
+	if (f2fs_lfs_mode(F2FS_I_SB(inode))) {
+		f2fs_err(F2FS_I_SB(inode),
+			"Swapfile not supported in LFS mode");
 		return -EINVAL;
 	}
+#ifdef CONFIG_F2FS_FS_DEDUP
+	if (f2fs_is_deduped_inode(inode)) {
+		f2fs_err(F2FS_I_SB(inode),
+			"Swapfile not supported in dedup mode");
+		return -EOPNOTSUPP;
+	}
+#endif
 
 	ret = f2fs_convert_inline_inode(inode);
 	if (ret)
@@ -4194,10 +4560,6 @@ static int f2fs_swap_activate(struct swap_info_struct *sis, struct file *file,
 
 	if (!f2fs_disable_compressed_file(inode))
 		return -EINVAL;
-
-	ret = filemap_fdatawrite(inode->i_mapping);
-	if (ret < 0)
-		return ret;
 
 	f2fs_precache_extents(inode);
 
@@ -4207,7 +4569,7 @@ static int f2fs_swap_activate(struct swap_info_struct *sis, struct file *file,
 
 	stat_inc_swapfile_inode(inode);
 	set_inode_flag(inode, FI_PIN_FILE);
-	f2fs_update_time(sbi, REQ_TIME);
+	f2fs_update_time(F2FS_I_SB(inode), REQ_TIME);
 	return ret;
 }
 
@@ -4322,27 +4684,42 @@ static int f2fs_iomap_begin(struct inode *inode, loff_t offset, loff_t length,
 	struct f2fs_map_blocks map = {};
 	pgoff_t next_pgofs = 0;
 	int err;
+#ifdef CONFIG_F2FS_SEQZONE
+	struct f2fs_inode_info* fi = F2FS_I(inode);
+#endif
 
 	map.m_lblk = bytes_to_blks(inode, offset);
 	map.m_len = bytes_to_blks(inode, offset + length - 1) - map.m_lblk + 1;
 	map.m_next_pgofs = &next_pgofs;
 	map.m_seg_type = f2fs_rw_hint_to_seg_type(inode->i_write_hint);
-	if (flags & IOMAP_WRITE)
+	if (flags & IOMAP_WRITE) {
 		map.m_may_create = true;
-
+#ifdef CONFIG_F2FS_SEQZONE
+		if (f2fs_seqzone_file(inode))
+			map.m_seqblk = fi->dio_cur_seqindex;
+	} else if (f2fs_seqzone_file(inode)) {
+		map.m_seqblk = get_seqzone_index(inode, map.m_lblk);
+#endif
+	}
 	err = f2fs_map_blocks(inode, &map, F2FS_GET_BLOCK_DIO);
 	if (err)
 		return err;
 
 	iomap->offset = blks_to_bytes(inode, map.m_lblk);
-
+#ifdef CONFIG_F2FS_SEQZONE
+	if (f2fs_seqzone_file(inode))
+		iomap->android_kabi_reserved1 = (u64)map.m_seqblk;
+#endif
 	/*
 	 * When inline encryption is enabled, sometimes I/O to an encrypted file
 	 * has to be broken up to guarantee DUN contiguity.  Handle this by
 	 * limiting the length of the mapping returned.
 	 */
 	map.m_len = fscrypt_limit_io_blocks(inode, map.m_lblk, map.m_len);
-
+#ifdef CONFIG_F2FS_SEQZONE
+	if ((flags & IOMAP_WRITE) && f2fs_seqzone_file(inode))
+		fi->dio_cur_seqindex += map.m_len;
+#endif
 	/*
 	 * We should never see delalloc or compressed extents here based on
 	 * prior flushing and checks.

@@ -162,15 +162,6 @@ TRACE_DEFINE_ENUM(EX_BLOCK_AGE);
 		{ EX_READ,	"Read" },				\
 		{ EX_BLOCK_AGE,	"Block Age" })
 
-#define show_lock_name(lock)						\
-	__print_symbolic(lock,						\
-		{ LOCK_NAME_CP_RWSEM,		"cp_rwsem" },		\
-		{ LOCK_NAME_NODE_CHANGE,	"node_change" },	\
-		{ LOCK_NAME_NODE_WRITE,		"node_write" },		\
-		{ LOCK_NAME_GC_LOCK,		"gc_lock" },		\
-		{ LOCK_NAME_CP_GLOBAL,		"cp_global" },		\
-		{ LOCK_NAME_IO_RWSEM,		"io_rwsem" })
-
 struct f2fs_sb_info;
 struct f2fs_io_info;
 struct extent_info;
@@ -2218,8 +2209,11 @@ DECLARE_EVENT_CLASS(f2fs__rw_start,
 		__string(cmdline, command)
 		__field(pid_t, pid)
 		__field(ino_t, ino)
+#ifdef CONFIG_F2FS_APPBOOST
+		__field(u64, mtime)
+		__field(u32, i_generation)
+#endif
 	),
-
 	TP_fast_assign(
 		/*
 		 * Replace the spaces in filenames and cmdlines
@@ -2235,13 +2229,24 @@ DECLARE_EVENT_CLASS(f2fs__rw_start,
 		(void)strreplace(__get_str(cmdline), ' ', '_');
 		__entry->pid = pid;
 		__entry->ino = inode->i_ino;
+#ifdef CONFIG_F2FS_APPBOOST
+		__entry->mtime = timespec64_to_ns(&inode->i_mtime);
+		__entry->i_generation = inode->i_generation;
+#endif
 	),
-
+#ifdef CONFIG_F2FS_APPBOOST
+	TP_printk("entry_name %s, offset %llu, bytes %d, cmdline %s,"
+		" pid %d, i_size %llu, ino %lu, mtime %llu, i_generation %u",
+		__get_str(pathbuf), __entry->offset, __entry->bytes,
+		__get_str(cmdline), __entry->pid, __entry->i_size,
+		(unsigned long) __entry->ino, __entry->mtime,  __entry->i_generation)
+#else
 	TP_printk("entry_name %s, offset %llu, bytes %d, cmdline %s,"
 		" pid %d, i_size %llu, ino %lu",
 		__get_str(pathbuf), __entry->offset, __entry->bytes,
 		__get_str(cmdline), __entry->pid, __entry->i_size,
 		(unsigned long) __entry->ino)
+#endif
 );
 
 DECLARE_EVENT_CLASS(f2fs__rw_end,
@@ -2291,161 +2296,128 @@ DEFINE_EVENT(f2fs__rw_start, f2fs_datawrite_start,
 );
 
 DEFINE_EVENT(f2fs__rw_end, f2fs_datawrite_end,
-
 	TP_PROTO(struct inode *inode, loff_t offset, int bytes),
 
 	TP_ARGS(inode, offset, bytes)
 );
 
-TRACE_EVENT(f2fs_lock_elapsed_time,
+#ifdef CONFIG_F2FS_FS_DEDUP
+DECLARE_EVENT_CLASS(f2fs__dedup_inode,
 
-	TP_PROTO(struct f2fs_sb_info *sbi, enum f2fs_lock_name lock_name,
-		bool is_write, struct task_struct *p, int ioprio,
-		unsigned long long total_time,
-		unsigned long long running_time,
-		unsigned long long runnable_time,
-		unsigned long long io_sleep_time,
-		unsigned long long other_time),
+	TP_PROTO(struct inode *inode, struct inode *inner),
 
-	TP_ARGS(sbi, lock_name, is_write, p, ioprio, total_time, running_time,
-		runnable_time, io_sleep_time, other_time),
+	TP_ARGS(inode, inner),
 
 	TP_STRUCT__entry(
-		__field(dev_t, dev)
-		__array(char, comm, TASK_COMM_LEN)
-		__field(pid_t, pid)
-		__field(int, prio)
-		__field(int, ioprio_class)
-		__field(int, ioprio_data)
-		__field(unsigned int, lock_name)
-		__field(bool, is_write)
-		__field(unsigned long long, total_time)
-		__field(unsigned long long, running_time)
-		__field(unsigned long long, runnable_time)
-		__field(unsigned long long, io_sleep_time)
-		__field(unsigned long long, other_time)
+		__field(dev_t,  dev)
+		__field(ino_t,  ino)
+		__field(ino_t,  pino)
+		__field(loff_t, size)
+		__field(unsigned int, nlink)
+		__field(ino_t,  inner_ino)
+		__field(unsigned int, inner_nlink)
 	),
 
 	TP_fast_assign(
-		__entry->dev		= sbi->sb->s_dev;
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
-		__entry->pid		= p->pid;
-		__entry->prio		= p->prio;
-		__entry->ioprio_class	= IOPRIO_PRIO_CLASS(ioprio);
-		__entry->ioprio_data	= IOPRIO_PRIO_DATA(ioprio);
-		__entry->lock_name	= lock_name;
-		__entry->is_write	= is_write;
-		__entry->total_time	= total_time;
-		__entry->running_time	= running_time;
-		__entry->runnable_time	= runnable_time;
-		__entry->io_sleep_time	= io_sleep_time;
-		__entry->other_time	= other_time;
+		__entry->dev    = inode->i_sb->s_dev;
+		__entry->ino    = inode->i_ino;
+		__entry->pino   = F2FS_I(inode)->i_pino;
+		__entry->nlink  = inode->i_nlink;
+		__entry->size   = inode->i_size;
+		__entry->inner_ino      = inner->i_ino;
+		__entry->inner_nlink    = inner->i_nlink;
 	),
 
-	TP_printk("dev = (%d,%d), comm: %s, pid: %d, prio: %d, "
-		"ioprio_class: %d, ioprio_data: %d, lock_name: %s, "
-		"lock_type: %s, total: %llu, running: %llu, "
-		"runnable: %llu, io_sleep: %llu, other: %llu",
-		show_dev(__entry->dev),
-		__entry->comm,
-		__entry->pid,
-		__entry->prio,
-		__entry->ioprio_class,
-		__entry->ioprio_data,
-		show_lock_name(__entry->lock_name),
-		__entry->is_write ? "wlock" : "rlock",
-		__entry->total_time,
-		__entry->running_time,
-		__entry->runnable_time,
-		__entry->io_sleep_time,
-		__entry->other_time)
+	TP_printk("dev = (%d,%d), ino = %lu, pino = %lu, "
+		"i_size = %lld, i_nlink = %u, "
+		"inner = %lu, inner i_nlink = %u",
+		show_dev_ino(__entry),
+		(unsigned long)__entry->pino,
+		__entry->size,
+		(unsigned int)__entry->nlink,
+		(unsigned long)__entry->inner_ino,
+		(unsigned int)__entry->inner_nlink)
 );
 
-DECLARE_EVENT_CLASS(f2fs_priority_update,
+DEFINE_EVENT(f2fs__dedup_inode, f2fs_dedup_ioc_create_layered_inode,
 
-	TP_PROTO(struct f2fs_sb_info *sbi, enum f2fs_lock_name lock_name,
-		bool is_write, struct task_struct *p, int orig_prio,
-		int new_prio),
+	TP_PROTO(struct inode *inode, struct inode *inner),
 
-	TP_ARGS(sbi, lock_name, is_write, p, orig_prio, new_prio),
+	TP_ARGS(inode, inner)
+);
+
+DEFINE_EVENT(f2fs__dedup_inode, f2fs_dedup_ioc_dedup_inode,
+
+	TP_PROTO(struct inode *inode, struct inode *inner),
+
+	TP_ARGS(inode, inner)
+);
+
+DEFINE_EVENT(f2fs__dedup_inode, f2fs_dedup_revoke_inode,
+
+	TP_PROTO(struct inode *inode, struct inode *inner),
+
+	TP_ARGS(inode, inner)
+);
+
+DEFINE_EVENT(f2fs__dedup_inode, f2fs_dedup_revoke_fail,
+
+	TP_PROTO(struct inode *inode, struct inode *inner),
+
+	TP_ARGS(inode, inner)
+);
+
+DEFINE_EVENT(f2fs__dedup_inode, f2fs_dedup_dec_inner_link,
+
+	TP_PROTO(struct inode *inode, struct inode *inner),
+
+	TP_ARGS(inode, inner)
+);
+
+DECLARE_EVENT_CLASS(f2fs__dedup_map,
+
+	TP_PROTO(struct inode *inode, struct inode *inner),
+
+	TP_ARGS(inode, inner),
 
 	TP_STRUCT__entry(
-		__field(dev_t, dev)
-		__array(char, comm, TASK_COMM_LEN)
-		__field(pid_t, pid)
-		__field(unsigned int, lock_name)
-		__field(bool, is_write)
-		__field(int, orig_prio)
-		__field(int, new_prio)
+		__field(dev_t,  dev)
+		__field(ino_t,  ino)
+		__field(loff_t, size)
+		__field(ino_t,  inner_ino)
+		__field(unsigned int, inner_nlink)
 	),
 
 	TP_fast_assign(
-		__entry->dev		= sbi->sb->s_dev;
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
-		__entry->pid		= p->pid;
-		__entry->lock_name	= lock_name;
-		__entry->is_write	= is_write;
-		__entry->orig_prio	= orig_prio;
-		__entry->new_prio	= new_prio;
+		__entry->dev    = inode->i_sb->s_dev;
+		__entry->ino    = inode->i_ino;
+		__entry->size   = inode->i_size;
+		__entry->inner_ino      = inner->i_ino;
+		__entry->inner_nlink    = inner->i_nlink;
 	),
 
-	TP_printk("dev = (%d,%d), comm: %s, pid: %d, lock_name: %s, "
-		"lock_type: %s, orig_prio: %d, new_prio: %d",
-		show_dev(__entry->dev),
-		__entry->comm,
-		__entry->pid,
-		show_lock_name(__entry->lock_name),
-		__entry->is_write ? "wlock" : "rlock",
-		__entry->orig_prio,
-		__entry->new_prio)
+	TP_printk("dev = (%d,%d), outer ino = %lu, i_size = %lld, "
+		"map to inner ino = %lu, inner i_nlink = %u",
+		show_dev_ino(__entry),
+		__entry->size,
+		(unsigned long)__entry->inner_ino,
+		(unsigned int)__entry->inner_nlink)
 );
 
-DEFINE_EVENT(f2fs_priority_update, f2fs_priority_uplift,
+DEFINE_EVENT(f2fs__dedup_map, f2fs_dedup_map_readpage,
 
-	TP_PROTO(struct f2fs_sb_info *sbi, enum f2fs_lock_name lock_name,
-		bool is_write, struct task_struct *p, int orig_prio,
-		int new_prio),
+	TP_PROTO(struct inode *inode, struct inode *inner),
 
-	TP_ARGS(sbi, lock_name, is_write, p, orig_prio, new_prio)
+	TP_ARGS(inode, inner)
 );
 
-DEFINE_EVENT(f2fs_priority_update, f2fs_priority_restore,
+DEFINE_EVENT(f2fs__dedup_map, f2fs_dedup_map_blocks,
 
-	TP_PROTO(struct f2fs_sb_info *sbi, enum f2fs_lock_name lock_name,
-		bool is_write, struct task_struct *p, int orig_prio,
-		int new_prio),
+	TP_PROTO(struct inode *inode, struct inode *inner),
 
-	TP_ARGS(sbi, lock_name, is_write, p, orig_prio, new_prio)
+	TP_ARGS(inode, inner)
 );
-
-TRACE_EVENT(f2fs_fault_report,
-
-	TP_PROTO(struct super_block *sb, unsigned int err_code,
-		const char *func, unsigned int data),
-
-	TP_ARGS(sb, err_code, func, data),
-
-	TP_STRUCT__entry(
-		__field(dev_t, dev)
-		__field(unsigned int, err_code)
-		__string(func, func)
-		__field(unsigned int, data)
-	),
-
-	TP_fast_assign(
-		__entry->dev		= sb->s_dev;
-		__entry->err_code	= err_code;
-		__assign_str(func, func);
-		__entry->data		= data;
-	),
-
-	TP_printk("dev = (%d,%d), err_code = %u, func = %s, data = %u",
-		show_dev(__entry->dev),
-		__entry->err_code,
-		__get_str(func),
-		__entry->data)
-);
-
+#endif /* CONFIG_F2FS_FS_DEDUP */
 #endif /* _TRACE_F2FS_H */
 
  /* This part must be outside protection */

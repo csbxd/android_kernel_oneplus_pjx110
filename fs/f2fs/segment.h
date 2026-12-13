@@ -36,6 +36,28 @@ static inline void sanity_check_seg_type(struct f2fs_sb_info *sbi,
 #define IS_WARM(t)	((t) == CURSEG_WARM_NODE || (t) == CURSEG_WARM_DATA)
 #define IS_COLD(t)	((t) == CURSEG_COLD_NODE || (t) == CURSEG_COLD_DATA)
 
+#ifdef CONFIG_F2FS_SEQZONE
+#define IS_CURSEG_SEQZONE(sbi, seg)	(\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_0)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_1)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_2)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_3)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_4)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_5)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_6)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA_7)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_0)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_1)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_2)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_3)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_4)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_5)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_6)->segno) ||	\
+	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA_7)->segno))
+#else
+#define IS_CURSEG_SEQZONE(sbi, seg)	(false)
+#endif
+
 #define IS_CURSEG(sbi, seg)						\
 	(((seg) == CURSEG_I(sbi, CURSEG_HOT_DATA)->segno) ||	\
 	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_DATA)->segno) ||	\
@@ -44,7 +66,46 @@ static inline void sanity_check_seg_type(struct f2fs_sb_info *sbi,
 	 ((seg) == CURSEG_I(sbi, CURSEG_WARM_NODE)->segno) ||	\
 	 ((seg) == CURSEG_I(sbi, CURSEG_COLD_NODE)->segno) ||	\
 	 ((seg) == CURSEG_I(sbi, CURSEG_COLD_DATA_PINNED)->segno) ||	\
-	 ((seg) == CURSEG_I(sbi, CURSEG_ALL_DATA_ATGC)->segno))
+	 ((seg) == CURSEG_I(sbi, CURSEG_ALL_DATA_ATGC)->segno) ||	\
+	IS_CURSEG_SEQZONE(sbi, (seg)))
+
+#ifdef CONFIG_F2FS_SEQZONE
+#define IS_CURSEC_SEQZONE(sbi, secno)	(	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_0)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_1)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_2)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_3)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_4)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_5)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_6)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA_7)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_0)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_1)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_2)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_3)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_4)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_5)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_6)->segno /		\
+	  (sbi)->segs_per_sec) ||	\
+	 ((secno) == CURSEG_I(sbi, CURSEG_WARM_DATA_7)->segno /		\
+	  (sbi)->segs_per_sec))
+#else
+#define IS_CURSEC_SEQZONE(sbi, secno)	(false)
+#endif
 
 #define IS_CURSEC(sbi, secno)						\
 	(((secno) == CURSEG_I(sbi, CURSEG_HOT_DATA)->segno /		\
@@ -62,7 +123,9 @@ static inline void sanity_check_seg_type(struct f2fs_sb_info *sbi,
 	 ((secno) == CURSEG_I(sbi, CURSEG_COLD_DATA_PINNED)->segno /	\
 	  (sbi)->segs_per_sec) ||	\
 	 ((secno) == CURSEG_I(sbi, CURSEG_ALL_DATA_ATGC)->segno /	\
-	  (sbi)->segs_per_sec))
+	  (sbi)->segs_per_sec) ||	\
+	 IS_CURSEC_SEQZONE(sbi, secno))
+
 
 #define MAIN_BLKADDR(sbi)						\
 	(SM_I(sbi) ? SM_I(sbi)->main_blkaddr : 				\
@@ -73,7 +136,6 @@ static inline void sanity_check_seg_type(struct f2fs_sb_info *sbi,
 
 #define MAIN_SEGS(sbi)	(SM_I(sbi)->main_segments)
 #define MAIN_SECS(sbi)	((sbi)->total_sections)
-#define has_unpinned_area(sbi)	((sbi)->pinned_area_max_secno < MAIN_SECS(sbi))
 
 #define TOTAL_SEGS(sbi)							\
 	(SM_I(sbi) ? SM_I(sbi)->segment_count : 				\
@@ -116,17 +178,6 @@ static inline void sanity_check_seg_type(struct f2fs_sb_info *sbi,
 	(((secno) == -1) ? -1: (secno) / (sbi)->secs_per_zone)
 #define GET_ZONE_FROM_SEG(sbi, segno)				\
 	GET_ZONE_FROM_SEC(sbi, GET_SEC_FROM_SEG(sbi, segno))
-
-static inline void f2fs_adjust_pinned_area_boundary(struct f2fs_sb_info *sbi)
-{
-	sbi->pinned_area_max_secno = MAIN_SECS(sbi);
-	if (f2fs_sb_has_blkzoned(sbi) && sbi->first_seq_zone_segno != NULL_SEGNO)
-		sbi->pinned_area_max_secno = min(sbi->pinned_area_max_secno,
-				GET_SEC_FROM_SEG(sbi, sbi->first_seq_zone_segno));
-	if (F2FS_OPTION(sbi).resizable_tail_secno)
-		sbi->pinned_area_max_secno = min(sbi->pinned_area_max_secno,
-				MAIN_SECS(sbi) - F2FS_OPTION(sbi).resizable_tail_secno);
-}
 
 #define GET_SUM_BLOCK(sbi, segno)				\
 	((sbi)->sm_info->ssa_blkaddr + (segno))
@@ -232,6 +283,9 @@ struct sec_entry {
 struct revoke_entry {
 	struct list_head list;
 	block_t old_addr;		/* for revoking when fail to commit */
+#ifdef CONFIG_F2FS_SEQZONE
+	pgoff_t old_seqzone_index;	/* for revoking when fail to commit */
+#endif
 	pgoff_t index;
 };
 
